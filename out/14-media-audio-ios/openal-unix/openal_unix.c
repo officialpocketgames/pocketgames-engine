@@ -486,6 +486,81 @@ static void log_al_error( ALenum e )
              tls_last_al < OAF_COUNT ? oa_info[tls_last_al].name : "no al call" );
 }
 
+/* ---------------------------------------------------------------- EAX (round 6 item 11) */
+
+/* OpenAL Soft built with ALSOFT_EAX has EAXSet/EAXGet/EAX*BufferMode but doesn't export them from
+ * its dylib (engine CI: the configure says "Building with legacy EAX extension support", `nm
+ * -gU` lists none of the four), so they are taken from alGetProcAddress at the first EAX call
+ * or EAX name a program asks for. A program that never asks for EAX never looks. Without them,
+ * logged once: EAXGet/EAXSet aren't found and answer AL_INVALID_OPERATION ("no EAX"). */
+#define AL_INVALID_OPERATION_VALUE 0xa004
+
+static struct
+{
+    oa_eax_get_set_fn set, get;
+    oa_eax_set_buffer_mode_fn set_buffer_mode;
+    oa_eax_get_buffer_mode_fn get_buffer_mode;
+} eax;
+static int eax_state;   /* 0: not looked yet; 1: all four; -1: not available (eax_lock held) */
+static pthread_mutex_t eax_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int eax_name( const char *name )
+{
+    return name && (!strcmp( name, "EAXSet" ) || !strcmp( name, "EAXGet" ) || !strcmp( name, "EAXSetBufferMode" ) ||
+                    !strcmp( name, "EAXGetBufferMode" ));
+}
+
+/* 1 when OpenAL Soft has the EAX functions (looked up once) */
+static int eax_lookup( void )
+{
+    int state;
+
+    pthread_mutex_lock( &eax_lock );
+    if (!eax_state)
+    {
+        void *set = oa_api->alGetProcAddress( "EAXSet" ), *get = oa_api->alGetProcAddress( "EAXGet" );
+        void *setbm = oa_api->alGetProcAddress( "EAXSetBufferMode" );
+        void *getbm = oa_api->alGetProcAddress( "EAXGetBufferMode" );
+
+        if (set && get)
+        {
+            eax.set = (oa_eax_get_set_fn)set;
+            eax.get = (oa_eax_get_set_fn)get;
+            eax.set_buffer_mode = (oa_eax_set_buffer_mode_fn)setbm;
+            eax.get_buffer_mode = (oa_eax_get_buffer_mode_fn)getbm;
+            eax_state = 1;
+            iom_log( LOG_PREFIX, "EAX from OpenAL Soft's alGetProcAddress: EAXSet, EAXGet%s%s",
+                     setbm ? ", EAXSetBufferMode" : "", getbm ? ", EAXGetBufferMode" : "" );
+        }
+        else
+        {
+            eax_state = -1;
+            iom_log( LOG_PREFIX, "EAX not available: OpenAL Soft's alGetProcAddress has no %s%s%s; EAX calls "
+                     "answer \"no EAX\"", set ? "" : "EAXSet", !set && !get ? ", " : "", get ? "" : "EAXGet" );
+        }
+    }
+    state = eax_state;
+    pthread_mutex_unlock( &eax_lock );
+    return state > 0;
+}
+
+/* whether the EAX function of this name is there (the buffer-mode pair, EAX-RAM, is optional) */
+static int eax_has( const char *name )
+{
+    if (!eax_lookup()) return 0;
+    if (!strcmp( name, "EAXSetBufferMode" )) return eax.set_buffer_mode != NULL;
+    if (!strcmp( name, "EAXGetBufferMode" )) return eax.get_buffer_mode != NULL;
+    return 1;
+}
+
+void oa_eax_reset( void )
+{
+    pthread_mutex_lock( &eax_lock );
+    eax_state = 0;
+    memset( &eax, 0, sizeof(eax) );
+    pthread_mutex_unlock( &eax_lock );
+}
+
 /* ---------------------------------------------------------------- round 6 item 10 */
 
 #define OA_GEN_LINES 32
@@ -866,11 +941,19 @@ static uint64_t al_call( uint32_t func, const uint64_t *a )
     case OAF_alGetSourcei64SOFT: api->alGetSourcei64SOFT( A_U(0), A_I(1), A_P(2) ); break;
     case OAF_alGetSource3i64SOFT: api->alGetSource3i64SOFT( A_U(0), A_I(1), A_P(2), A_P(3), A_P(4) ); break;
     case OAF_alGetSourcei64vSOFT: api->alGetSourcei64vSOFT( A_U(0), A_I(1), A_P(2) ); break;
-    /* EAX (round 6 item 10) */
-    case OAF_EAXSet: return (uint64_t)(uint32_t)api->EAXSet( A_P(0), A_U(1), A_U(2), A_P(3), A_U(4) );
-    case OAF_EAXGet: return (uint64_t)(uint32_t)api->EAXGet( A_P(0), A_U(1), A_U(2), A_P(3), A_U(4) );
-    case OAF_EAXSetBufferMode: return (uint8_t)api->EAXSetBufferMode( A_I(0), A_P(1), A_I(2) );
-    case OAF_EAXGetBufferMode: return (uint64_t)(uint32_t)api->EAXGetBufferMode( A_U(0), A_P(1) );
+    /* EAX (round 6 items 10, 11): looked up at the first use; without it, "no EAX" */
+    case OAF_EAXSet:
+        if (!eax_lookup()) return AL_INVALID_OPERATION_VALUE;
+        return (uint64_t)(uint32_t)eax.set( A_P(0), A_U(1), A_U(2), A_P(3), A_U(4) );
+    case OAF_EAXGet:
+        if (!eax_lookup()) return AL_INVALID_OPERATION_VALUE;
+        return (uint64_t)(uint32_t)eax.get( A_P(0), A_U(1), A_U(2), A_P(3), A_U(4) );
+    case OAF_EAXSetBufferMode:
+        if (!eax_has( "EAXSetBufferMode" )) return 0;
+        return (uint8_t)eax.set_buffer_mode( A_I(0), A_P(1), A_I(2) );
+    case OAF_EAXGetBufferMode:
+        if (!eax_has( "EAXGetBufferMode" )) return 0;
+        return (uint64_t)(uint32_t)eax.get_buffer_mode( A_U(0), A_P(1) );
     default: break;   /* the ALC, PE-only and unsupported entries never come here */
     }
     return 0;
@@ -893,9 +976,14 @@ static oa_status openal_call( struct openal32_call_params *params, int wow64 )
     params->ret = 0;
     if (oa_info[func].flags & OA_PE)
     {
-        /* the PE side answered *GetProcAddress itself and tells: name, found */
-        if (func == OAF_alGetProcAddress) log_query( func, A_P(0), a[1] ? "found" : "not found" );
-        else log_query( func, A_P(1), a[2] ? "found" : "not found" );
+        /* the PE side looked in its own exports and tells: name, found. It keeps the answer
+         * when this returns 1; an EAX name is found only when OpenAL Soft has EAX (item 11). */
+        const char *name = func == OAF_alGetProcAddress ? A_P(0) : A_P(1);
+        int found = !!(func == OAF_alGetProcAddress ? a[1] : a[2]);
+
+        if (found && eax_name( name ) && !eax_has( name )) found = 0;
+        log_query( func, name, found ? "found" : "not found" );
+        params->ret = found;
         return 0;
     }
     if (oa_info[func].flags & OA_UNSUP)

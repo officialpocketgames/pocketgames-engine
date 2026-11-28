@@ -145,7 +145,14 @@ fi
 xcrun nm -gU "$DYLIB" | awk '{print $3}' | sed 's/^_//' | sort -u > "$WORKDIR/exports.txt"
 FUNCS="$PART/pe/dlls/openal32/openal32_funcs.h"
 [ -f "$HERE/openal32_funcs.h" ] && FUNCS="$HERE/openal32_funcs.h"   # in the relinking kit
-sed -n 's/^ *OA(\([A-Za-z0-9_]*\),.*/\1/p' "$FUNCS" | sort -u > "$WORKDIR/needed.txt"
+# the exports only: the list stops before OPENAL32_EAX_FUNCS, which OpenAL Soft doesn't export
+# (openal32's unix side takes those from alGetProcAddress; spec 14 round 6 item 11)
+sed -n '/^#define OPENAL32_EAX_FUNCS/q; s/^ *OA(\([A-Za-z0-9_]*\),.*/\1/p' "$FUNCS" | sort -u > "$WORKDIR/needed.txt"
+if xcrun strings -a "$DYLIB" | grep -qx 'EAXSet'; then
+  echo "EAX: the name EAXSet is in the library (its alGetProcAddress table)"
+else
+  echo "note: no EAXSet string in the library; the device log will say \"EAX not available\""
+fi
 missing=$(comm -23 "$WORKDIR/needed.txt" "$WORKDIR/exports.txt" | tr '\n' ' ')
 [ -z "$missing" ] || { echo "OpenAL Soft lacks: $missing" >&2; fail=1; }
 [ $fail -eq 0 ] || exit 1

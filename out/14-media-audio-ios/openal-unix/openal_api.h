@@ -183,19 +183,23 @@ void alGetSourcei64SOFT( ALuint id, ALenum param, ALint64SOFT *v );
 void alGetSource3i64SOFT( ALuint id, ALenum param, ALint64SOFT *v1, ALint64SOFT *v2, ALint64SOFT *v3 );
 void alGetSourcei64vSOFT( ALuint id, ALenum param, ALint64SOFT *v );
 
-/* EAX 2.0-5.0, in OpenAL Soft built with ALSOFT_EAX (the first argument is a GUID) */
-ALenum EAXSet( const void *property_set, ALuint property, ALuint source, ALvoid *value, ALuint size );
-ALenum EAXGet( const void *property_set, ALuint property, ALuint source, ALvoid *value, ALuint size );
-ALboolean EAXSetBufferMode( ALsizei n, const ALuint *buffers, ALint value );
-ALenum EAXGetBufferMode( ALuint buffer, ALint *reserved );
+/* EAX 2.0-5.0, in OpenAL Soft built with ALSOFT_EAX (the first argument is a GUID). Not dylib
+ * exports: only reached through alGetProcAddress (openal_unix.c, round 6 item 11). */
+typedef ALenum (*oa_eax_get_set_fn)( const void *property_set, ALuint property, ALuint source, ALvoid *value,
+                                     ALuint size );
+typedef ALboolean (*oa_eax_set_buffer_mode_fn)( ALsizei n, const ALuint *buffers, ALint value );
+typedef ALenum (*oa_eax_get_buffer_mode_fn)( ALuint buffer, ALint *reserved );
 
-/* one member per export of the list, typed as the function above */
+/* one member per function OpenAL Soft exports, typed as the function above */
 struct oa_api
 {
 #define OA(name, flags, ptrmask) __typeof__(&name) name;
-    OPENAL32_FUNCS
+    OPENAL32_CORE_FUNCS
 #undef OA
 };
+
+/* host tests: forget the EAX lookup, so the next EAX call or name looks again */
+void oa_eax_reset( void );
 
 extern const struct oa_api *oa_api;   /* openal_link.c (the app), or a test's fakes */
 extern uint64_t (*oa_clock)( void );  /* monotonic ns for the 10 s call counts; the tests set their own */

@@ -9,7 +9,7 @@
 static const struct oa_api real_api =
 {
 #define OA(name, flags, ptrmask) name,
-    OPENAL32_FUNCS
+    OPENAL32_CORE_FUNCS
 #undef OA
 };
 

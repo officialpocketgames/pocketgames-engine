@@ -23,7 +23,8 @@
 #define OA_UNSUP 0x4
 #define OA_PE    0x8
 
-#define OPENAL32_FUNCS \
+/* the functions OpenAL Soft exports: the unix side links them (openal_link.c) */
+#define OPENAL32_CORE_FUNCS \
     /* OpenAL 1.1 */ \
     OA(alEnable,               OA_CTX, 0x00) \
     OA(alDisable,              OA_CTX, 0x00) \
@@ -175,12 +176,20 @@
     OA(alSourcei64vSOFT,       OA_CTX, 0x04) \
     OA(alGetSourcei64SOFT,     OA_CTX, 0x04) \
     OA(alGetSource3i64SOFT,    OA_CTX, 0x1c) \
-    OA(alGetSourcei64vSOFT,    OA_CTX, 0x04) \
-    /* EAX 2.0-5.0 (spec 14 round 6 item 10: OpenAL Soft built with ALSOFT_EAX) */ \
+    OA(alGetSourcei64vSOFT,    OA_CTX, 0x04)
+
+/* EAX 2.0-5.0 (spec 14 round 6 items 10 and 11): OpenAL Soft built with ALSOFT_EAX has them,
+ * but doesn't export them from its dylib, so the unix side gets them at run time through
+ * alGetProcAddress, only when a program asks for EAX. build-openal.sh's export check stops
+ * at this list. */
+#define OPENAL32_EAX_FUNCS \
     OA(EAXSet,                 OA_CTX, 0x09) \
     OA(EAXGet,                 OA_CTX, 0x09) \
     OA(EAXSetBufferMode,       OA_CTX, 0x02) \
     OA(EAXGetBufferMode,       OA_CTX, 0x02)
+
+/* every export of openal32.dll; the order is the function index */
+#define OPENAL32_FUNCS OPENAL32_CORE_FUNCS OPENAL32_EAX_FUNCS
 
 enum openal32_func
 {

@@ -69,6 +69,16 @@ static ALenum f_EAXGet( const void *g, ALuint property, ALuint source, ALvoid *v
     if (value && size >= 4) memcpy( value, "\x01\x02\x03\x04", 4 );
     return 0xa004;
 }
+/* like OpenAL Soft built with EAX: the EAX functions only through alGetProcAddress (item 11) */
+static int fake_eax, proc_lookups;
+static void *f_alGetProcAddress( const ALchar *name )
+{
+    proc_lookups++;
+    if (!fake_eax) return NULL;
+    if (!strcmp( name, "EAXSet" )) return (void *)f_EAXSet;
+    if (!strcmp( name, "EAXGet" )) return (void *)f_EAXGet;
+    return NULL;   /* no EAX-RAM buffer modes */
+}
 static uint64_t fake_now = 1000000000ull;
 static uint64_t f_clock( void ) { return fake_now; }
 static ALCboolean f_alcCloseDevice( ALCdevice *d ) { if (!d) return ALC_FALSE; closed++; return ALC_TRUE; }
@@ -127,7 +137,7 @@ static struct oa_api fake =
     .alGetString = f_alGetString, .alBufferData = f_alBufferData, .alSourcefv = f_alSourcefv,
     .alSourcef = f_alSourcef,
     .alcGetError = f_alcGetError, .alGetError = f_alGetError, .alIsExtensionPresent = f_alIsExtensionPresent,
-    .alSourcePlay = f_alSourcePlay, .EAXSet = f_EAXSet, .EAXGet = f_EAXGet,
+    .alSourcePlay = f_alSourcePlay, .alGetProcAddress = f_alGetProcAddress,
     .alGenSources = f_alGenSources, .alGenBuffers = f_alGenBuffers,
 };
 const struct oa_api *oa_api = &fake;
@@ -337,7 +347,13 @@ int main( void )
         static const uint8_t guid[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
         uint32_t value = 7;
 
+        /* round 6 item 11: everything so far ran without looking for EAX */
+        CHECK_INT( proc_lookups, 0 );
+        test_log_clear();
+        fake_eax = 1;
         CHECK_INT( C64( EAXSet, P(guid), 3, 9, P(&value), 4 ), 0 );
+        CHECK_INT( test_log_count( "[openal] EAX from OpenAL Soft's alGetProcAddress: EAXSet, EAXGet" ), 1 );
+        CHECK_INT( proc_lookups, 4 );                     /* looked once */
         CHECK( eax_guid == guid && eax_value == &value );
         CHECK_INT( eax_property, 3 );
         CHECK_INT( eax_source, 9 );
@@ -351,6 +367,29 @@ int main( void )
             CHECK_MEM( v, "\x01\x02\x03\x04", 4 );
         }
         test_leave_window();
+        CHECK_INT( proc_lookups, 4 );
+        CHECK_INT( test_log_count( "[openal] EAX " ), 1 );
+        /* the PE side's GetProcAddress answers: EAXSet kept, the missing buffer mode dropped */
+        CHECK_INT( C64( alGetProcAddress, P("EAXSet"), 1, 0, 0, 0 ), 1 );
+        CHECK_INT( C64( alGetProcAddress, P("EAXSetBufferMode"), 1, 0, 0, 0 ), 0 );
+        CHECK_INT( test_log_count( "[openal] alGetProcAddress(\"EAXSetBufferMode\") -> not found" ), 1 );
+        CHECK_INT( C64( EAXSetBufferMode, 1, P(&value), 0, 0, 0 ), 0 );   /* "no EAX-RAM", no crash */
+        CHECK_INT( C64( alGetProcAddress, P("alBufferData"), 1, 0, 0, 0 ), 1 );   /* other names as found */
+
+        /* without EAX in OpenAL Soft: one line, and "no EAX" answers */
+        oa_eax_reset();
+        fake_eax = 0;
+        test_log_clear();
+        CHECK_INT( C64( EAXSet, P(guid), 3, 9, P(&value), 4 ), 0xa004 );
+        CHECK_INT( C64( EAXGet, P(guid), 3, 9, P(&value), 4 ), 0xa004 );
+        CHECK_INT( C64( alcGetProcAddress, dev2, P("EAXGet"), 1, 0, 0 ), 0 );
+        CHECK_INT( C64( EAXGetBufferMode, 1, P(&value), 0, 0, 0 ), 0 );
+        CHECK_INT( test_log_count( "[openal] EAX not available: OpenAL Soft's alGetProcAddress has no EAXSet, EAXGet; "
+                                   "EAX calls answer \"no EAX\"" ), 1 );
+        CHECK_INT( test_log_count( "[openal] EAX " ), 1 );
+        CHECK_INT( test_log_count( "[openal] alcGetProcAddress(\"EAXGet\") -> not found" ), 1 );
+        oa_eax_reset();
+        fake_eax = 1;
     }
 
     /* round 6 item 10: what a short probe checks */

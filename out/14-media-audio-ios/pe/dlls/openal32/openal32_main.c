@@ -161,7 +161,8 @@ ALboolean AL_API alIsExtensionPresent( const ALchar *name ) { return (ALboolean)
 void * AL_API alGetProcAddress( const ALchar *name )
 {
     void *proc = name ? (void *)GetProcAddress( openal32_module, name ) : NULL;
-    C2( alGetProcAddress, P(name), I(proc != NULL) );   /* logged by the unix side, once per name */
+    /* the unix side logs it, and keeps an EAX name only when OpenAL Soft has EAX */
+    if (!C2( alGetProcAddress, P(name), I(proc != NULL) )) proc = NULL;
     return proc;
 }
 ALenum AL_API alGetEnumValue( const ALchar *name ) { return (ALenum)C1( alGetEnumValue, P(name) ); }
@@ -243,7 +244,8 @@ ALCboolean AL_API alcIsExtensionPresent( ALCdevice *device, const ALCchar *name 
 void * AL_API alcGetProcAddress( ALCdevice *device, const ALCchar *name )
 {
     void *proc = name ? (void *)GetProcAddress( openal32_module, name ) : NULL;
-    C3( alcGetProcAddress, H(device), P(name), I(proc != NULL) );   /* logged by the unix side, once per name */
+    /* the unix side logs it, and keeps an EAX name only when OpenAL Soft has EAX */
+    if (!C3( alcGetProcAddress, H(device), P(name), I(proc != NULL) )) proc = NULL;
     return proc;
 }
 ALCenum AL_API alcGetEnumValue( ALCdevice *device, const ALCchar *name ) { return (ALCenum)C2( alcGetEnumValue, H(device), P(name) ); }
