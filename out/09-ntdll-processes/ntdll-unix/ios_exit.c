@@ -39,6 +39,7 @@
 #include "ios_session_pure.h"   /* spec 22 */
 #include "ios_diag_pure.h"      /* spec 09 round 4 */
 #include "ios_fd.h"             /* spec 09 round 7 */
+#include "ios_dircache.h"       /* spec 09 round 8 */
 
 #ifdef WINE_IOS
 
@@ -296,18 +297,30 @@ void ios_lock_init_ntdll(void)
 
 static _Thread_local struct ios_lookup_stats *lookup_stats;
 
+/* round 8 (12): microseconds of the monotonic clock, for a lookup's time */
+ULONG64 ios_files_clock_us(void)
+{
+    struct timespec ts;
+
+    clock_gettime( CLOCK_MONOTONIC, &ts );
+    return (ULONG64)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
 /***********************************************************************
  *           ios_files_lookup
  *
- * Round 4 (3): one NtQueryAttributesFile, NtQueryFullAttributesFile or NtOpenFile of the
- * calling thread. More than 2000 in 10 s write one line per 10 s with the three most frequent
- * NT paths (ios_lookup_note).
+ * Round 4 (3): one NtQueryAttributesFile, NtQueryFullAttributesFile, NtOpenFile or (round 8)
+ * NtCreateFile of the calling thread, which started at start_us (ios_files_clock_us). More than
+ * 2000 in 10 s write one line per 10 s with the three most frequent NT paths and, round 8 (12),
+ * each call's rate, average time and misses, and the directory cache's size and hit rate since
+ * the line before (ios_lookup_note, ios_dircache_get_stats).
  */
-void ios_files_lookup( const UNICODE_STRING *nt_name, NTSTATUS status )
+void ios_files_lookup( const UNICODE_STRING *nt_name, NTSTATUS status, int api, ULONG64 start_us )
 {
-    struct timespec ts;
-    char path[IOS_LOOKUP_PATH_LEN], line[3 * IOS_LOOKUP_PATH_LEN + 128];
-    uint64_t now;
+    static struct ios_dircache_stats prev;   /* of the last line, any thread's */
+    struct ios_dircache_stats dc;
+    char path[IOS_LOOKUP_PATH_LEN], line[3 * IOS_LOOKUP_PATH_LEN + 400];
+    ULONG64 now_us = ios_files_clock_us();
     int len = 0;
     TEB *teb = ios_current_teb();
 
@@ -316,11 +329,22 @@ void ios_files_lookup( const UNICODE_STRING *nt_name, NTSTATUS status )
     if (nt_name && nt_name->Buffer && nt_name->Length)
         len = ntdll_wcstoumbs( nt_name->Buffer, nt_name->Length / sizeof(WCHAR), path, sizeof(path) - 1, FALSE );
     path[len > 0 ? len : 0] = 0;
-    clock_gettime( CLOCK_MONOTONIC, &ts );
-    now = (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 + 1;
-    if (ios_lookup_note( lookup_stats, now, path, (unsigned int)status, line, sizeof(line) ))
-        ios_log( "[files] thread %04x of process %04x: %s\n", (int)HandleToULong( teb->ClientId.UniqueThread ),
-                 (int)HandleToULong( teb->ClientId.UniqueProcess ), line );
+    if (ios_lookup_note( lookup_stats, now_us / 1000 + 1, path, (unsigned int)status, api,
+                         (unsigned int)min( now_us - start_us, 0xffffffffull ), line, sizeof(line) ))
+    {
+        uint64_t lookups, hits, reads;
+
+        ios_dircache_get_stats( &dc );
+        lookups = dc.lookups - prev.lookups;
+        hits = dc.hits - prev.hits;
+        reads = dc.reads - prev.reads;
+        prev = dc;
+        ios_log( "[files] thread %04x of process %04x: %s; directory cache %u folders, %llu KB, %llu%% of %llu "
+                 "lookups answered, %llu reads, %llu evicted\n", (int)HandleToULong( teb->ClientId.UniqueThread ),
+                 (int)HandleToULong( teb->ClientId.UniqueProcess ), line, dc.dirs,
+                 (unsigned long long)(dc.bytes >> 10), lookups ? (unsigned long long)(hits * 100 / lookups) : 0ull,
+                 (unsigned long long)lookups, (unsigned long long)reads, (unsigned long long)dc.evicted );
+    }
 }
 
 void ios_files_thread_gone(void)

@@ -306,7 +306,8 @@ extern int ios_thread_kill_defer( int at_wait );
 extern void ios_killed_at_boundary(void);
 /* round 4 (1.2-1.3): ntdll's identity and log for ios_lock.c; item 3: file lookups */
 extern void ios_lock_init_ntdll(void);
-extern void ios_files_lookup( const UNICODE_STRING *nt_name, NTSTATUS status );
+extern void ios_files_lookup( const UNICODE_STRING *nt_name, NTSTATUS status, int api, ULONG64 start_us );
+extern ULONG64 ios_files_clock_us(void);   /* round 8 (12) */
 extern void ios_files_thread_gone(void);
 /* C3: the calling thread is the one that booted its pseudo-process */
 extern void ios_proc_set_main_thread( struct ios_proc *proc );

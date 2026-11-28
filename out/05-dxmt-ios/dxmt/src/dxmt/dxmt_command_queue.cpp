@@ -7,11 +7,14 @@
 // Changed for MYIOSDECK (spec 05 item 90: Metal objects in the memory ledger).
 // Changed for MYIOSDECK (spec 06 round 3: a command block that can't be had: wait, retry, never write through
 // null; a 32-bit process at most 3 frames ahead).
+// Changed for MYIOSDECK (spec 07 clarification 10: the threads end with EndThread; the [dxmt-mem]
+// thread is held by the queues).
 #include "dxmt_command_queue.hpp"
 #include "Metal.hpp"
 #include "dxmt_chunk_slots.hpp"
 #include "dxmt_mem_report.hpp" // MYIOSDECK spec 05 item 90
 #include "dxmt_statistics.hpp"
+#include "thread_end.hpp" // MYIOSDECK spec 07 clarification 10
 #include "util_atomic_wait.hpp"
 #include "util_bitness.hpp"
 #include "util_env.hpp"
@@ -116,7 +119,9 @@ CommandQueue::CommandQueue(WMT::Device device) :
     }
   }
 
-  memledger::StartReport(); // MYIOSDECK spec 05 item 90: the [dxmt-mem] lines, once per process
+  /* MYIOSDECK spec 05 item 90: the [dxmt-mem] lines; spec 07 clarification 10: their thread
+     runs while a queue holds it */
+  memledger::HoldReport();
 }
 
 CommandQueue::~CommandQueue() {
@@ -127,13 +132,24 @@ CommandQueue::~CommandQueue() {
   ready_for_commit++;
   atomic_notify_one(ready_for_commit);
   SharedEventListener_destroy(shared_event_listener);
-  encodeThread.join();
-  finishThread.join();
+  /* MYIOSDECK spec 07 clarification 10: the queue's three threads end here, before the device's
+     last Release returns; one releasing its own device is let go and the modules pinned */
+  const ThreadEnd encode_end = EndThread(encodeThread, "encode");
+  const ThreadEnd finish_end = EndThread(finishThread, "finish");
   for (unsigned i = 0; i < kCommandChunkCount; i++) {
     auto &chunk = chunks[i];
     chunk.reset();
   };
-  event_listener_thread.join();
+  const ThreadEnd listener_end = EndThread(event_listener_thread, "event listener");
+  memledger::DropReport(); // spec 07 clarification 10: the last queue stops the [dxmt-mem] thread
+  {
+    static std::atomic<unsigned> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+      Logger::info(ThreadsEndedLine(
+          "command queue destroyed",
+          {{"encode", encode_end}, {"finish", finish_end}, {"event listener", listener_end}}
+      ));
+  }
   TRACE("Destructed command queue");
 }
 

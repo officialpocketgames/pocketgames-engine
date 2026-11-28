@@ -24,6 +24,10 @@ status=0
 # device bug of build 9: set_queue_mask without a queue fd (server/ios_queue_pure.h)
 $cc $flags -I"$src" -o "$build/test_queue_mask" "$here/test_queue_mask.c" && "$build/test_queue_mask" || status=1
 
+# clarification 13 (build 108): the server-loop watchdog's decisions and frame walk
+$cc $flags -I"$src" -o "$build/test_watchdog" "$here/test_watchdog.c" "$src/ios_watchdog_rules.c" && \
+    "$build/test_watchdog" || status=1
+
 # spec 17 Part J, Part H: sock.c's own state mapping, extracted, with Darwin's numbers; Wine's
 # headers from WINE_SRC (default refs/wine-11.4 of this repository)
 wine_src=${WINE_SRC:-"$here/../../../refs/wine-11.4"}

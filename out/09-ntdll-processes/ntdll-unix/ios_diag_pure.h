@@ -48,20 +48,39 @@ struct ios_lookup_path
     unsigned int status;     /* of its latest lookup */
 };
 
+/* round 8 item 12: the calls counted, each with its rate, average time and misses */
+enum ios_lookup_api
+{
+    IOS_LOOKUP_QUERY_ATTRIBUTES,       /* NtQueryAttributesFile */
+    IOS_LOOKUP_QUERY_FULL_ATTRIBUTES,  /* NtQueryFullAttributesFile */
+    IOS_LOOKUP_OPEN,                   /* NtOpenFile */
+    IOS_LOOKUP_CREATE,                 /* NtCreateFile */
+    IOS_LOOKUP_APIS
+};
+
+struct ios_lookup_api_stats
+{
+    unsigned int count;
+    unsigned int misses;     /* STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND */
+    uint64_t     total_us;
+};
+
 struct ios_lookup_stats
 {
     uint64_t               start_ms;   /* of the window; 0: none yet */
     unsigned int           count;
     unsigned int           used;
     struct ios_lookup_path paths[IOS_LOOKUP_PATHS];
+    struct ios_lookup_api_stats apis[IOS_LOOKUP_APIS];
 };
 
-/* Counts one lookup at now_ms (never 0). When it starts a new window and the window before it
- * had more than IOS_LOOKUP_LIMIT lookups, writes the line for that window into line (without the
- * thread and process prefix: "<n> lookups in 10 s; most often: <path> (<k> times, <status>), ...")
+/* Counts one lookup (api, taking us microseconds) at now_ms (never 0). When it starts a new
+ * window and the window before it had more than IOS_LOOKUP_LIMIT lookups, writes the line for
+ * that window into line (without the thread and process prefix: "<n> lookups in 10 s; most
+ * often: <path> (<k> times, <status>), ...; NtQueryAttributesFile <r>/s <t> us <m>% missed, ...")
  * and returns 1; else 0. */
 int ios_lookup_note( struct ios_lookup_stats *stats, uint64_t now_ms, const char *path,
-                     unsigned int status, char *line, size_t len );
+                     unsigned int status, int api, unsigned int us, char *line, size_t len );
 
 /* The indexes of the (up to) three most counted paths, most first (ties: the earlier entry);
  * returns how many. */

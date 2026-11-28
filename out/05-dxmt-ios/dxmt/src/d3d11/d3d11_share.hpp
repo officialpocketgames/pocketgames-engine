@@ -9,8 +9,11 @@
 // - the lines: each kind once per process, then counted, and every 10 s one line per kind that
 //   came again (ShareLog).
 // The table itself is on the unix side (winemetal/unix/dxmt_share_table.h).
+// Spec 05 item 95: the texture, fence and open lines name the device (d3d11_device_log.hpp).
 
 #pragma once
+
+#include "d3d11_device_log.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -102,20 +105,28 @@ Hex(uint64_t value) {
   return text;
 }
 
-/* "[d3d11] shared texture <w>x<h> <format> misc 0x<flags> bind 0x<flags> -> <outcome>" */
+/* "[d3d11] shared texture <w>x<h> <format> misc 0x<flags> bind 0x<flags> on device <n> -> <outcome>"
+   (item 95: the creating device's number) */
 inline std::string
-TextureLine(uint32_t width, uint32_t height, const std::string &format, uint32_t misc, uint32_t bind,
-            const std::string &outcome) {
+TextureLine(unsigned device, uint32_t width, uint32_t height, const std::string &format, uint32_t misc,
+            uint32_t bind, const std::string &outcome) {
   return "[d3d11] shared texture " + std::to_string(width) + "x" + std::to_string(height) + " " + format +
-         " misc " + Hex(misc) + " bind " + Hex(bind) + " -> " + outcome;
+         " misc " + Hex(misc) + " bind " + Hex(bind) + " on " + d11log::DeviceTag(device) + " -> " + outcome;
 }
 
-/* "[d3d11] open shared <handle or name>: found|missing|mismatch (<what differs>)"; `what` is
-   "texture" or "fence" ("open shared fence 0x..."). */
+/* "[d3d11] shared fence on device <n> -> <outcome>" (item 95) */
 inline std::string
-OpenLine(const char *what, const std::string &handle, const char *outcome, const std::string &detail) {
+FenceLine(unsigned device, const std::string &outcome) {
+  return "[d3d11] shared fence on " + d11log::DeviceTag(device) + " -> " + outcome;
+}
+
+/* "[d3d11] open shared <handle or name> on device <n>: found|missing|mismatch (<what differs>)";
+   `what` is "texture" or "fence" ("open shared fence 0x..."); item 95: the opening device. */
+inline std::string
+OpenLine(const char *what, unsigned device, const std::string &handle, const char *outcome,
+         const std::string &detail) {
   std::string line = std::string("[d3d11] open shared ") + (std::strcmp(what, "fence") == 0 ? "fence " : "") +
-                     handle + ": " + outcome;
+                     handle + " on " + d11log::DeviceTag(device) + ": " + outcome;
   if (!detail.empty())
     line += " (" + detail + ")";
   return line;
@@ -227,7 +238,10 @@ private:
 struct WMTTextureInfo;
 
 namespace dxmt::share {
-void Note(const std::string &kind, bool warn, const std::string &line);
+/* true when the line itself was written (its kind's first; spec 05 item 95) */
+bool Note(const std::string &kind, bool warn, const std::string &line);
+/* spec 05 item 95: a D3DKMT call's result, the first 20 per process in full */
+void NoteKmtResult(const char *call, uint32_t status, const std::string &detail);
 /* from every Present: the repeat lines, when due (one relaxed load when none waits) */
 void Tick();
 Desc DescOf(const WMTTextureInfo &info);

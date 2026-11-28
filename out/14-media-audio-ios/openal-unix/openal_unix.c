@@ -23,9 +23,11 @@
 //   closed.
 
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 
 #include "ios_media_wow.h"
 #include "media_log.h"
@@ -49,6 +51,7 @@ struct oa_handle
     uint16_t gen;
     uint32_t device;       /* a context's device id */
     int game_paused;       /* a device the program paused itself */
+    int pending_error;     /* round 6 item 9: an ALC error the call log read, kept for the program */
 };
 
 struct oa_proc
@@ -92,6 +95,7 @@ static uint32_t handle_alloc( int kind, void *host, const void *peb )
         handles[i].peb = peb;
         handles[i].device = 0;
         handles[i].game_paused = 0;
+        handles[i].pending_error = 0;
         return ((uint32_t)handles[i].gen << 16) | (i + 1);
     }
     return 0;
@@ -302,6 +306,202 @@ static void log_device_open( const void *peb, ALCdevice *dev )
     iom_log( LOG_PREFIX, "device opened: %s, %d Hz", name ? name : "?", rate );
 }
 
+/* round 6 item 9: device names Windows programs ask for (Creative's router and DirectSound), which
+ * the iOS build of OpenAL Soft doesn't know */
+static int windows_device_name( const char *name )
+{
+    static const char *const names[] = { "DirectSound3D", "DirectSound", "MMSYSTEM", "Generic Hardware",
+                                         "Generic Software" };
+    unsigned int i;
+
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (!strcasecmp( name, names[i] )) return 1;
+    return 0;
+}
+
+/* the names opened as the default device, each logged once */
+#define OA_MAPPED_MAX 16
+static char mapped_names[OA_MAPPED_MAX][64];
+static unsigned int mapped_count;
+
+static void log_mapped( const char *name )
+{
+    unsigned int i;
+
+    for (i = 0; i < mapped_count; i++)
+        if (!strncmp( mapped_names[i], name, sizeof(mapped_names[i]) - 1 )) return;
+    if (mapped_count == OA_MAPPED_MAX) return;
+    snprintf( mapped_names[mapped_count++], sizeof(mapped_names[0]), "%s", name );
+    iom_log( LOG_PREFIX, "device \"%.63s\" opened as the default device", name );
+}
+
+/* alcOpenDevice: a Windows name, or any name that fails, opens the default device (lock held) */
+static ALCdevice *open_device( const char *name )
+{
+    ALCdevice *dev;
+
+    if (!name || !*name) return oa_api->alcOpenDevice( name );
+    if (!windows_device_name( name ) && (dev = oa_api->alcOpenDevice( name ))) return dev;
+    if ((dev = oa_api->alcOpenDevice( NULL ))) log_mapped( name );
+    return dev;
+}
+
+/* ---------------------------------------------------------------- the call log (round 6 item 9) */
+
+#define OA_LIFECYCLE_LINES 32
+#define OA_AL_ERROR_LINES 10
+#define OA_QUERY_MAX 256
+#define OA_PERIOD_NS 10000000000ull
+
+static uint64_t monotonic_ns( void )
+{
+    struct timespec ts;
+
+    clock_gettime( CLOCK_MONOTONIC, &ts );
+    return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+}
+uint64_t (*oa_clock)( void ) = monotonic_ns;   /* the host tests set their own */
+
+static int null_pending_error;               /* the NULL device's (lock held) */
+static int lifecycle_lines;                  /* lock held */
+static volatile int32_t al_error_lines;
+static pthread_mutex_t query_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { uint32_t func; char name[56]; } queries[OA_QUERY_MAX];
+static unsigned int query_count;
+static volatile uint64_t al_calls, play_calls, period_start;
+static __thread uint32_t tls_last_al = OAF_COUNT;   /* the thread's last al* call before alGetError */
+
+/* where a device's (or the NULL device's) pending error lives; NULL for an unknown handle */
+static int *alc_pending( uint32_t device )
+{
+    struct oa_handle *h;
+
+    if (!device) return &null_pending_error;
+    return (h = handle_get( device, H_DEVICE )) ? &h->pending_error : NULL;
+}
+
+/* reads OpenAL Soft's error for the log, and keeps it for the program's next alcGetError */
+static ALCenum take_alc_error( uint32_t device )
+{
+    int *pending = alc_pending( device );
+    ALCenum e;
+
+    if (pending && *pending) return *pending;
+    e = oa_api->alcGetError( device ? host_of( device, H_DEVICE ) : NULL );
+    if (pending) *pending = e;
+    return e;
+}
+
+/* the first 32 device and context calls, with result and ALC error (lock held) */
+static void log_lifecycle( uint32_t func, const uint64_t *a, uint64_t ret )
+{
+    char attrs[200];
+    const ALCint *attr;
+    size_t n = 0;
+    unsigned int i;
+
+    switch (func)
+    {
+    case OAF_alcOpenDevice: case OAF_alcCloseDevice: case OAF_alcCreateContext:
+    case OAF_alcDestroyContext: case OAF_alcMakeContextCurrent:
+        break;
+    default:
+        return;
+    }
+    if (lifecycle_lines >= OA_LIFECYCLE_LINES) return;
+    lifecycle_lines++;
+    switch (func)
+    {
+    case OAF_alcOpenDevice:
+        iom_log( LOG_PREFIX, "alcOpenDevice(%s%.63s%s) -> %#x, error %#x", A_P(0) ? "\"" : "",
+                 A_P(0) ? (const char *)A_P(0) : "NULL", A_P(0) ? "\"" : "", (unsigned int)ret,
+                 (unsigned int)take_alc_error( (uint32_t)ret ) );
+        break;
+    case OAF_alcCloseDevice:
+        iom_log( LOG_PREFIX, "alcCloseDevice(%#x) -> %u, error %#x", (unsigned int)a[0], (unsigned int)ret,
+                 ret ? 0u : (unsigned int)take_alc_error( (uint32_t)a[0] ) );
+        break;
+    case OAF_alcCreateContext:
+        attrs[0] = 0;
+        for (attr = A_P(1), i = 0; attr && attr[0] && i < 16 && n < sizeof(attrs) - 32; attr += 2, i++)
+            n += (size_t)snprintf( attrs + n, sizeof(attrs) - n, "%s%#x %d", i ? ", " : "", (unsigned int)attr[0],
+                                   (int)attr[1] );
+        iom_log( LOG_PREFIX, "alcCreateContext(%#x, {%s}) -> %#x, error %#x", (unsigned int)a[0], attrs,
+                 (unsigned int)ret, (unsigned int)take_alc_error( (uint32_t)a[0] ) );
+        break;
+    case OAF_alcDestroyContext:
+        iom_log( LOG_PREFIX, "alcDestroyContext(%#x)%s", (unsigned int)a[0], "" );
+        break;
+    default:
+        iom_log( LOG_PREFIX, "alcMakeContextCurrent(%#x) -> %u%s", (unsigned int)a[0], (unsigned int)ret,
+                 ret ? "" : " (not a context)" );
+        break;
+    }
+}
+
+/* every extension and *GetProcAddress name with its answer, once per name and function */
+static void log_query( uint32_t func, const char *name, const char *answer )
+{
+    unsigned int i;
+
+    if (!name) name = "(null)";
+    pthread_mutex_lock( &query_lock );
+    for (i = 0; i < query_count; i++)
+        if (queries[i].func == func && !strncmp( queries[i].name, name, sizeof(queries[i].name) - 1 )) break;
+    if (i < query_count || query_count == OA_QUERY_MAX)
+    {
+        pthread_mutex_unlock( &query_lock );
+        return;
+    }
+    queries[query_count].func = func;
+    snprintf( queries[query_count].name, sizeof(queries[0].name), "%s", name );
+    query_count++;
+    pthread_mutex_unlock( &query_lock );
+    iom_log( LOG_PREFIX, "%s(\"%.55s\") -> %s", oa_info[func].name, name, answer );
+}
+
+static const char *al_error_name( ALenum e )
+{
+    switch (e)
+    {
+    case 0xa001: return "AL_INVALID_NAME";
+    case 0xa002: return "AL_INVALID_ENUM";
+    case 0xa003: return "AL_INVALID_VALUE";
+    case 0xa004: return "AL_INVALID_OPERATION";
+    case 0xa005: return "AL_OUT_OF_MEMORY";
+    }
+    return "?";
+}
+
+/* the first 10 nonzero alGetError answers, with the thread's call before */
+static void log_al_error( ALenum e )
+{
+    if (__atomic_fetch_add( &al_error_lines, 1, __ATOMIC_RELAXED ) >= OA_AL_ERROR_LINES) return;
+    iom_log( LOG_PREFIX, "alGetError -> %#x (%s), after %s", (unsigned int)e, al_error_name( e ),
+             tls_last_al < OAF_COUNT ? oa_info[tls_last_al].name : "no al call" );
+}
+
+/* the al* calls and alSourcePlay(v) of the last 10 s, while there are any */
+static void count_al_call( uint32_t func )
+{
+    uint64_t now = oa_clock(), start = __atomic_load_n( &period_start, __ATOMIC_RELAXED );
+
+    if (func != OAF_alGetError) tls_last_al = func;
+    __atomic_add_fetch( &al_calls, 1, __ATOMIC_RELAXED );
+    if (func == OAF_alSourcePlay || func == OAF_alSourcePlayv) __atomic_add_fetch( &play_calls, 1, __ATOMIC_RELAXED );
+    if (!start)
+    {
+        __atomic_compare_exchange_n( &period_start, &start, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED );
+        return;
+    }
+    if (now - start < OA_PERIOD_NS ||
+        !__atomic_compare_exchange_n( &period_start, &start, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED ))
+        return;
+    iom_log( LOG_PREFIX, "last %.1f s: %llu al calls, %llu alSourcePlay", (now - start) / 1e9,
+             (unsigned long long)__atomic_exchange_n( &al_calls, 0, __ATOMIC_RELAXED ),
+             (unsigned long long)__atomic_exchange_n( &play_calls, 0, __ATOMIC_RELAXED ) );
+}
+
 /* the ALC calls and strings: their handles, current contexts and lists (lock held) */
 static uint64_t alc_call( uint32_t func, const uint64_t *a, const void *peb )
 {
@@ -315,7 +515,7 @@ static uint64_t alc_call( uint32_t func, const uint64_t *a, const void *peb )
     switch (func)
     {
     case OAF_alcOpenDevice:
-        if (!(dev = api->alcOpenDevice( A_P(0) ))) return 0;
+        if (!(dev = open_device( A_P(0) ))) return 0;
         if (!(id = handle_alloc( H_DEVICE, dev, peb )))
         {
             api->alcCloseDevice( dev );
@@ -383,7 +583,17 @@ static uint64_t alc_call( uint32_t func, const uint64_t *a, const void *peb )
         if ((host = host_of( (uint32_t)a[0], H_CONTEXT ))) api->alcSuspendContext( host );
         return 0;
     case OAF_alcGetError:
+    {
+        /* an error the call log read first is still the program's (round 6 item 9) */
+        ALCenum *pending = alc_pending( (uint32_t)a[0] ), e;
+
+        if (pending && (e = *pending))
+        {
+            *pending = 0;
+            return (uint64_t)(uint32_t)e;
+        }
         return (uint64_t)(uint32_t)api->alcGetError( host_of( (uint32_t)a[0], H_DEVICE ) );
+    }
     case OAF_alcIsExtensionPresent:
         if (A_P(1) && extension_hidden( A_P(1), strlen( A_P(1) ) )) return ALC_FALSE;
         return (uint8_t)api->alcIsExtensionPresent( host_of( (uint32_t)a[0], H_DEVICE ), A_P(1) );
@@ -481,7 +691,12 @@ static uint64_t al_call( uint32_t func, const uint64_t *a )
     case OAF_alGetInteger: return (uint64_t)(uint32_t)api->alGetInteger( A_I(0) );
     case OAF_alGetFloat: return float_bits( api->alGetFloat( A_I(0) ) );
     case OAF_alGetDouble: return double_bits( api->alGetDouble( A_I(0) ) );
-    case OAF_alGetError: return (uint64_t)(uint32_t)api->alGetError();
+    case OAF_alGetError:
+    {
+        ALenum e = api->alGetError();
+        if (e) log_al_error( e );
+        return (uint64_t)(uint32_t)e;
+    }
     case OAF_alIsExtensionPresent:
         if (A_P(0) && extension_hidden( A_P(0), strlen( A_P(0) ) )) return 0;
         return (uint8_t)api->alIsExtensionPresent( A_P(0) );
@@ -581,7 +796,14 @@ static oa_status openal_call( struct openal32_call_params *params, int wow64 )
             if (oa_info[func].ptrmask & (1u << i)) a[i] = (uint64_t)(uintptr_t)iom_guest_ptr( (uint32_t)a[i] );
 
     params->ret = 0;
-    if (oa_info[func].flags & (OA_UNSUP | OA_PE))
+    if (oa_info[func].flags & OA_PE)
+    {
+        /* the PE side answered *GetProcAddress itself and tells: name, found */
+        if (func == OAF_alGetProcAddress) log_query( func, A_P(0), a[1] ? "found" : "not found" );
+        else log_query( func, A_P(1), a[2] ? "found" : "not found" );
+        return 0;
+    }
+    if (oa_info[func].flags & OA_UNSUP)
     {
         log_unsupported( func );
         return 0;
@@ -590,11 +812,15 @@ static oa_status openal_call( struct openal32_call_params *params, int wow64 )
     {
         apply_context( peb );
         params->ret = al_call( func, a );
+        count_al_call( func );
+        if (func == OAF_alIsExtensionPresent) log_query( func, A_P(0), params->ret ? "1" : "0" );
         return 0;
     }
     pthread_mutex_lock( &lock );
     params->ret = alc_call( func, a, peb );
+    log_lifecycle( func, a, params->ret );
     pthread_mutex_unlock( &lock );
+    if (func == OAF_alcIsExtensionPresent) log_query( func, A_P(1), params->ret ? "1" : "0" );
     return 0;
 }
 

@@ -310,6 +310,10 @@ static void call_req_handler( struct thread *thread )
 
     if (debug_level) trace_request();
 
+#ifdef WINE_IOS
+    /* clarification 13: what the watchdog reports if the server thread stops in here */
+    ios_wd_request_begin( req, current->id, current->process ? current->process->id : 0 );
+#endif
     if (req < REQ_NB_REQUESTS)
         req_handlers[req]( &current->req, &reply );
     else
@@ -331,6 +335,9 @@ static void call_req_handler( struct thread *thread )
         }
     }
     current = NULL;
+#ifdef WINE_IOS
+    ios_wd_request_end();
+#endif
 }
 
 /* read a request from a thread */

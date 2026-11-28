@@ -1,9 +1,12 @@
 #pragma once
+// Changed for MYIOSDECK (spec 05 item 95: GetSharedHandle and CreateSharedHandle results logged
+// through the resource's NoteShareHandleCall). Upstream: DXMT a3a6e8f, MIT (see LICENSE).
 
 /* header only: use it as an aggregated object */
 
 #include "dxgi1_2.h"
 #include "log/log.hpp"
+#include "../d3d11/d3d11_device_log.hpp" // MYIOSDECK spec 05 item 95: d11log::Kind
 
 namespace dxmt {
 
@@ -69,7 +72,13 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   GetSharedHandle(HANDLE *pSharedHandle) final {
-    return resource_->GetSharedHandle(pSharedHandle);
+    HRESULT hr = resource_->GetSharedHandle(pSharedHandle);
+    /* MYIOSDECK spec 05 item 95: the result, the first 20 per process */
+    resource_->NoteShareHandleCall(
+        d11log::Kind::GetSharedHandle, "IDXGIResource::GetSharedHandle", hr,
+        SUCCEEDED(hr) && pSharedHandle ? *pSharedHandle : nullptr
+    );
+    return hr;
   }
 
   HRESULT
@@ -103,7 +112,14 @@ public:
   STDMETHODCALLTYPE
   CreateSharedHandle(const SECURITY_ATTRIBUTES *attributes, DWORD access,
                      const WCHAR *name, HANDLE *handle) final {
-    return resource_->CreateSharedHandle(attributes, access, name, handle);
+    HRESULT hr = resource_->CreateSharedHandle(attributes, access, name, handle);
+    /* MYIOSDECK spec 05 item 95: the result, the first 20 per process */
+    resource_->NoteShareHandleCall(
+        d11log::Kind::CreateSharedHandle, name ? "IDXGIResource1::CreateSharedHandle (named)"
+                                               : "IDXGIResource1::CreateSharedHandle",
+        hr, SUCCEEDED(hr) && handle ? *handle : nullptr
+    );
+    return hr;
   }
 
 private:

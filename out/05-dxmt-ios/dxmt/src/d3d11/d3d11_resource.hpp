@@ -3,11 +3,13 @@
 // DXMT patch 0013, marked inline, see LICENSE-NOTES.md). Upstream: DXMT a3a6e8f, MIT (see LICENSE).
 // Also changed for MYIOSDECK (spec 05 clarification 63: QueryInterface counted).
 // Also changed for MYIOSDECK (spec 05 item 91: QueryExtraInterface, for a shared texture's keyed mutex).
+// Also changed for MYIOSDECK (spec 05 item 95: E_NOINTERFACE answers and the handle calls logged).
 #include "dxmt_buffer.hpp"
 #include "dxmt_dynamic.hpp"
 #include "dxmt_staging.hpp"
 #include "dxmt_texture.hpp"
 #include "d3d11_device_child.hpp"
+#include "d3d11_iid_names.hpp"  // MYIOSDECK spec 05 item 95
 #include "com/com_pointer.hpp"
 #include "com/com_guid.hpp"
 #include "d3d11_view.hpp"
@@ -234,6 +236,7 @@ public:
           return S_OK;
         }
       }
+      d11log::NoteQueryMiss(tag::debug_name.data(), this->m_parent->d11log_number, riid); // MYIOSDECK item 95
       return E_NOINTERFACE;
     }
     /* end of LGPL block */
@@ -242,11 +245,36 @@ public:
     if (SUCCEEDED(QueryExtraInterface(riid, ppvObject)))
       return S_OK;
 
+    /* MYIOSDECK spec 05 item 95: every E_NOINTERFACE answer, once per interface, kind and device */
+    d11log::NoteQueryMiss(tag::debug_name.data(), this->m_parent->d11log_number, riid);
+
     if (logQueryInterfaceError(__uuidof(typename tag::COM), riid)) {
       WARN("D3D11Resource(", tag::debug_name ,"): Unknown interface query ", str::format(riid));
     }
 
     return E_NOINTERFACE;
+  }
+
+  /* MYIOSDECK spec 05 item 95: an IDXGIResource handle call's result (MTLDXGIResource), the first
+     20 per process of each */
+  void
+  NoteShareHandleCall(d11log::Kind kind, const char *call, HRESULT hr, HANDLE handle) {
+    d11log::NoteFirst(kind, FAILED(hr), [&] {
+      std::string resource(tag::debug_name);
+      if constexpr (requires { this->desc.Width; }) {
+        resource += " " + std::to_string(this->desc.Width);
+        if constexpr (requires { this->desc.Height; })
+          resource += "x" + std::to_string(this->desc.Height);
+        if constexpr (requires { this->desc.Format; })
+          resource += " format " + std::to_string(unsigned(this->desc.Format));
+      } else if constexpr (requires { this->desc.ByteWidth; }) {
+        resource += " " + std::to_string(this->desc.ByteWidth) + " bytes";
+      }
+      resource += " misc " + d11log::Hex32(uint32_t(this->desc.MiscFlags));
+      return d11log::HandleLine(
+          call, this->m_parent->d11log_number, int32_t(hr), uint64_t(reinterpret_cast<uintptr_t>(handle)), resource
+      );
+    });
   }
 
   /* MYIOSDECK spec 05 item 91: an interface QueryInterface doesn't know; *ppvObject is null */

@@ -216,6 +216,9 @@ static void test_mixer( void )
     CHECK_INT( m.passes, 1 );
     CHECK_INT( a.short_passes, 0 );
     CHECK_INT( ia_padding( &a ), 256 );
+    /* round 6 item 9: the peak of the data read (|-0.5|), then a new window */
+    CHECK_NEAR( ia_take_peak( &a ), 0.5, 1.0 / 32768 );
+    CHECK_NEAR( ia_take_peak( &a ), 0.0, 0 );
 
     /* underrun: what is there is mixed, the rest is silence, counted */
     ia_mix( &m, out, 512, sizeof(out) );
@@ -225,6 +228,10 @@ static void test_mixer( void )
     CHECK_INT( a.short_passes, 1 );
     CHECK_INT( a.missing_frames, 256 );
     CHECK_INT( m.passes, 2 );
+    ia_mix( &m, out, 64, sizeof(out) );                 /* nothing left: no data, no peak */
+    ia_take_peak( &a );
+    ia_mix( &m, out, 64, sizeof(out) );
+    CHECK_NEAR( ia_take_peak( &a ), 0.0, 0 );
 
     /* rate mapping: a 24 kHz stream on a 48 kHz device; the half frame carries to the next pass */
     free( a.ring );

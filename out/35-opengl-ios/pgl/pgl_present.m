@@ -612,14 +612,14 @@ void *pgl_drawable_last_copy( pgl_drawable *d, void **event, uint64_t *value )
     struct pgl_present *p;
     void *tex = NULL;
 
-    pthread_mutex_lock( &d->lock );
+    pgl_drawable_lock( d, __func__ );
     if ((p = d->present) && p->last_slot >= 0)
     {
         tex = p->tex[p->last_slot];
         *event = p->event;
         *value = p->event_value;
     }
-    pthread_mutex_unlock( &d->lock );
+    pgl_drawable_unlock( d );
     return tex;
 }
 

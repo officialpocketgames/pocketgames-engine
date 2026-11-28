@@ -6,9 +6,13 @@
 
 namespace dxmt::memledger {
 
-/* Starts the process's report thread, once: it wakes every 250 ms and writes the lines
-   ReportSchedule says are due. DXMT_MEM_LOG=0 leaves the lines out (the ledger still counts).
-   Not in the ios_wow_native build, whose threads may not outlive a program (spec 33). */
-void StartReport();
+/* Spec 07 clarification 10: each command queue holds the report thread from its creation to its
+   destruction. The first hold starts it: it wakes every 250 ms and writes the lines
+   ReportSchedule says are due. The last drop stops it and waits for it to end before returning,
+   so no code of the module runs on it after the last device goes. DXMT_MEM_LOG=0 leaves the
+   lines out (the ledger still counts). Not in the ios_wow_native build, whose threads may not
+   outlive a program (spec 33). */
+void HoldReport();
+void DropReport();
 
 } // namespace dxmt::memledger

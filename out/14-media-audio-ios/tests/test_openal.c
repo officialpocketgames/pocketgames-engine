@@ -37,7 +37,26 @@ static ALCcontext *thread_ctx, *ctx_at_call;
 
 static int dev_index( ALCdevice *d ) { return (int)((uintptr_t)d - (uintptr_t)devices) / (int)sizeof(devices[0]); }
 
-static ALCdevice *f_alcOpenDevice( const ALCchar *name ) { return (ALCdevice *)&devices[opened++ % 4]; }
+/* the fake knows the default device (no name) and "Fake Device", like OpenAL Soft's iOS build */
+static char open_names[8][32];
+static int open_calls;
+static int fail_opens;          /* every open fails, with fake_alc_error on the NULL device */
+static ALCenum fake_alc_error;   /* alcGetError's answer, cleared by reading it (as OpenAL) */
+static ALCdevice *f_alcOpenDevice( const ALCchar *name )
+{
+    snprintf( open_names[open_calls++ % 8], sizeof(open_names[0]), "%s", name ? name : "(default)" );
+    if (fail_opens) { fake_alc_error = 0xa004; return NULL; }
+    if (name && strcmp( name, "Fake Device" )) return NULL;
+    return (ALCdevice *)&devices[opened++ % 4];
+}
+static ALCenum f_alcGetError( ALCdevice *d ) { ALCenum e = fake_alc_error; fake_alc_error = 0; return e; }
+static int al_errors_left;
+static ALenum f_alGetError( void ) { return al_errors_left > 0 ? (al_errors_left--, 0xa003) : 0; }
+static ALboolean f_alIsExtensionPresent( const ALchar *name ) { return 0; }
+static int plays;
+static void f_alSourcePlay( ALuint id ) { plays++; }
+static uint64_t fake_now = 1000000000ull;
+static uint64_t f_clock( void ) { return fake_now; }
 static ALCboolean f_alcCloseDevice( ALCdevice *d ) { if (!d) return ALC_FALSE; closed++; return ALC_TRUE; }
 static ALCcontext *f_alcCreateContext( ALCdevice *d, const ALCint *attrs )
 {
@@ -87,6 +106,8 @@ static struct oa_api fake =
     .alcDevicePauseSOFT = f_alcDevicePauseSOFT, .alcDeviceResumeSOFT = f_alcDeviceResumeSOFT,
     .alGetString = f_alGetString, .alBufferData = f_alBufferData, .alSourcefv = f_alSourcefv,
     .alSourcef = f_alSourcef,
+    .alcGetError = f_alcGetError, .alGetError = f_alGetError, .alIsExtensionPresent = f_alIsExtensionPresent,
+    .alSourcePlay = f_alSourcePlay,
 };
 const struct oa_api *oa_api = &fake;
 
@@ -109,6 +130,9 @@ int main( void )
     void *peb_a = (void *)0x1000, *peb_b = (void *)0x2000;
     uint64_t dev, dev2, ctx_a, ctx_b, need;
     char buf[128];
+    int i;
+
+    oa_clock = f_clock;   /* before any call: the 10 s counts run on the fake clock */
 
     /* devices and the open log, once per pseudo-process */
     test_peb = peb_a;
@@ -250,6 +274,121 @@ int main( void )
     CHECK_INT( C64( alcGetContextsDevice, ctx_a, 0, 0, 0, 0 ), 0 );
     test_peb = peb_b;
     CHECK_INT( C64( alcGetContextsDevice, ctx_b, 0, 0, 0, 0 ), dev2 );   /* the other process's stays */
+
+    /* round 6 item 9: Windows device names, and any name that fails, open the default device */
+    test_log_clear();
+    open_calls = 0;
+    CHECK( C64( alcOpenDevice, P("DirectSound3D"), 0, 0, 0, 0 ) != 0 );
+    CHECK_INT( open_calls, 1 );
+    CHECK( !strcmp( open_names[0], "(default)" ) );        /* not even tried by name */
+    CHECK_INT( test_log_count( "[openal] device \"DirectSound3D\" opened as the default device" ), 1 );
+    CHECK( C64( alcOpenDevice, P("DirectSound3D"), 0, 0, 0, 0 ) != 0 );
+    CHECK_INT( test_log_count( "opened as the default device" ), 1 );   /* once per name */
+    CHECK( C64( alcOpenDevice, P("generic software"), 0, 0, 0, 0 ) != 0 );   /* any case */
+    CHECK( C64( alcOpenDevice, P("MMSYSTEM"), 0, 0, 0, 0 ) != 0 );
+    CHECK( C64( alcOpenDevice, P("Generic Hardware"), 0, 0, 0, 0 ) != 0 );
+    CHECK( C64( alcOpenDevice, P("DirectSound"), 0, 0, 0, 0 ) != 0 );
+    open_calls = 0;
+    CHECK( C64( alcOpenDevice, P("Speakers (Realtek High Definition Audio)"), 0, 0, 0, 0 ) != 0 );
+    CHECK_INT( open_calls, 2 );                            /* the name, then the default */
+    CHECK( !strcmp( open_names[1], "(default)" ) );
+    CHECK_INT( test_log_count( "[openal] device \"Speakers (Realtek High Definition Audio)\" opened as the default "
+                               "device" ), 1 );
+    open_calls = 0;
+    CHECK( C64( alcOpenDevice, P("Fake Device"), 0, 0, 0, 0 ) != 0 );   /* a name it knows: as asked */
+    CHECK_INT( open_calls, 1 );
+    CHECK_INT( test_log_count( "opened as the default device" ), 6 );
+    test_enter_window();
+    {
+        char *name = test_arena_alloc( 16 );
+        strcpy( name, "DirectSound3D" );
+        open_calls = 0;
+        CHECK( C32( alcOpenDevice, test_guest( name ), 0, 0, 0, 0 ) != 0 );   /* a 32-bit program's name */
+        CHECK( !strcmp( open_names[0], "(default)" ) );
+    }
+    test_leave_window();
+
+    /* round 6 item 9, the call log. Device and context calls, with result and ALC error; an
+     * error the log read stays the program's */
+    test_log_clear();
+    {
+        ALCint attrs[] = { ALC_FREQUENCY, 44100, 0x1010, 32, 0 };
+        uint64_t d, c;
+
+        d = C64( alcOpenDevice, 0, 0, 0, 0, 0 );
+        CHECK_INT( test_log_count( "[openal] alcOpenDevice(NULL) -> 0x" ), 1 );
+        CHECK_INT( test_log_count( ", error 0" ), 1 );
+        c = C64( alcCreateContext, d, P(attrs), 0, 0, 0 );
+        CHECK_INT( test_log_count( "[openal] alcCreateContext(0x" ), 1 );
+        CHECK_INT( test_log_count( ", {0x1007 44100, 0x1010 32}) -> 0x" ), 1 );
+        CHECK_INT( C64( alcMakeContextCurrent, c, 0, 0, 0, 0 ), ALC_TRUE );
+        CHECK_INT( test_log_count( ") -> 1" ), 1 );
+        C64( alcMakeContextCurrent, 0x7777, 0, 0, 0, 0 );
+        CHECK_INT( test_log_count( "alcMakeContextCurrent(0x7777) -> 0 (not a context)" ), 1 );
+        C64( alcDestroyContext, c, 0, 0, 0, 0 );
+        CHECK_INT( test_log_count( "[openal] alcDestroyContext(0x" ), 1 );
+        CHECK_INT( C64( alcCloseDevice, d, 0, 0, 0, 0 ), ALC_TRUE );
+        CHECK_INT( test_log_count( "[openal] alcCloseDevice(0x" ), 1 );
+
+        fail_opens = 1;
+        CHECK_INT( C64( alcOpenDevice, P("Nowhere"), 0, 0, 0, 0 ), 0 );
+        fail_opens = 0;
+        CHECK_INT( test_log_count( "[openal] alcOpenDevice(\"Nowhere\") -> 0, error 0xa004" ), 1 );
+        CHECK_INT( C64( alcGetError, 0, 0, 0, 0, 0 ), 0xa004 );   /* still the program's */
+        CHECK_INT( C64( alcGetError, 0, 0, 0, 0, 0 ), 0 );
+        /* the first 32 only */
+        for (i = 0; i < 40; i++) C64( alcMakeContextCurrent, 0, 0, 0, 0, 0 );
+        CHECK( test_log_count( "alcMakeContextCurrent(0) -> 1" ) > 0 );
+        test_log_clear();
+        C64( alcOpenDevice, 0, 0, 0, 0, 0 );
+        CHECK_INT( test_log_count( "alcOpenDevice(" ), 0 );
+    }
+
+    /* extension and GetProcAddress names with the answer, once per name */
+    test_log_clear();
+    C64( alIsExtensionPresent, P("EAX2.0"), 0, 0, 0, 0 );
+    C64( alIsExtensionPresent, P("EAX2.0"), 0, 0, 0, 0 );
+    CHECK_INT( test_log_count( "[openal] alIsExtensionPresent(\"EAX2.0\") -> 0" ), 1 );
+    C64( alcIsExtensionPresent, dev2, P("ALC_EXT_EFX"), 0, 0, 0 );
+    CHECK_INT( test_log_count( "[openal] alcIsExtensionPresent(\"ALC_EXT_EFX\") -> 1" ), 1 );
+    C64( alcIsExtensionPresent, dev2, P("ALC_SOFT_loopback"), 0, 0, 0 );   /* hidden: 0 */
+    CHECK_INT( test_log_count( "[openal] alcIsExtensionPresent(\"ALC_SOFT_loopback\") -> 0" ), 1 );
+    C64( alcIsExtensionPresent, dev2, P("ALC_EXT_CAPTURE"), 0, 0, 0 );     /* asked earlier: not again */
+    CHECK_INT( test_log_count( "ALC_EXT_CAPTURE" ), 0 );
+    C64( alGetProcAddress, P("alGenEffects"), 1, 0, 0, 0 );   /* the PE side's answer: found */
+    C64( alGetProcAddress, P("alGenEffects"), 1, 0, 0, 0 );
+    C64( alcGetProcAddress, dev2, P("EAXSet"), 0, 0, 0 );
+    CHECK_INT( test_log_count( "[openal] alGetProcAddress(\"alGenEffects\") -> found" ), 1 );
+    CHECK_INT( test_log_count( "[openal] alcGetProcAddress(\"EAXSet\") -> not found" ), 1 );
+    CHECK_INT( test_log_count( "unsupported" ), 0 );
+    test_enter_window();
+    {
+        char *name = test_arena_alloc( 16 );
+        strcpy( name, "EAXGet" );
+        C32( alGetProcAddress, test_guest( name ), 0, 0, 0, 0 );   /* a 32-bit program's name */
+        CHECK_INT( test_log_count( "[openal] alGetProcAddress(\"EAXGet\") -> not found" ), 1 );
+    }
+    test_leave_window();
+
+    /* the first 10 nonzero alGetError answers, with the call before */
+    test_log_clear();
+    C64( alSourcef, 1, 0x100a, f32bits( 0.5f ), 0, 0 );
+    al_errors_left = 12;
+    for (i = 0; i < 14; i++) C64( alGetError, 0, 0, 0, 0, 0 );
+    CHECK_INT( test_log_count( "[openal] alGetError -> 0xa003 (AL_INVALID_VALUE), after alSourcef" ), 10 );
+
+    /* every 10 s, the al* calls and alSourcePlay, while there are any */
+    test_log_clear();
+    fake_now += 11000000000ull;
+    C64( alSourcePlay, 1, 0, 0, 0, 0 );
+    CHECK_INT( plays, 1 );
+    CHECK_INT( test_log_count( "[openal] last 11.0 s: " ), 1 );
+    CHECK_INT( test_log_count( " al calls, 1 alSourcePlay" ), 1 );
+    C64( alSourcePlay, 1, 0, 0, 0, 0 );
+    CHECK_INT( test_log_count( "[openal] last " ), 1 );          /* not again within 10 s */
+    fake_now += 10000000000ull;
+    C64( alSourcef, 1, 0x100a, f32bits( 0.5f ), 0, 0 );
+    CHECK_INT( test_log_count( "[openal] last 10.0 s: 2 al calls, 1 alSourcePlay" ), 1 );
 
     return test_report( "test_openal" );
 }

@@ -240,7 +240,8 @@ void wineserver_kill_programs( int exit_code )
 {
     __atomic_store_n( &force_quit_code, exit_code, __ATOMIC_RELAXED );
     __atomic_store_n( &force_quit_pending, 1, __ATOMIC_RELEASE );
-    __atomic_add_fetch( &g_wineserver_force_quits, 1, __ATOMIC_ACQ_REL );
+    /* clarification 13: the watchdog dumps the server thread if the loop doesn't take it */
+    ios_wd_force_quit_asked( (unsigned int)__atomic_add_fetch( &g_wineserver_force_quits, 1, __ATOMIC_ACQ_REL ));
     wineserver_request_wake();
 }
 
@@ -248,6 +249,7 @@ int ios_take_force_quit( int *exit_code )
 {
     if (!__atomic_exchange_n( &force_quit_pending, 0, __ATOMIC_ACQ_REL )) return 0;
     *exit_code = __atomic_load_n( &force_quit_code, __ATOMIC_RELAXED );
+    ios_wd_force_quit_taken( (unsigned int)__atomic_load_n( &g_wineserver_force_quits, __ATOMIC_ACQUIRE ));
     return 1;
 }
 

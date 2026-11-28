@@ -99,8 +99,10 @@ TestReport() {
   CHECK(lines[1] == "d3d11 calls, top 1-4: Draw 100/s (10.0/Present), def:Draw 50/s (5.0/Present), "
                     "IASetInputLayout 20/s (2.0/Present), PSSetShader 20/s (2.0/Present)");
   CHECK(lines[2] == "d3d11 calls, top 5-5: SwapChain::Present 10/s (1.0/Present)");
-  CHECK(lines[3] == "d3d11 work per Present: 15.0 draws (0.5 indirect), 0.0 dispatches, maps 4.0 discard / 0.0 "
-                    "no-overwrite / 0.0 other, 0.0 updates, 0.0 copies, 0.0 clears, 0.0 command lists");
+  // spec 05 item 95: the table's work is device 1's (work() with no device), one line for it
+  CHECK(lines[3] == "d3d11 work per Present, device 1 (0 calls/s): 15.0 draws (0.5 indirect), 0.0 dispatches, maps "
+                    "4.0 discard / 0.0 no-overwrite / 0.0 other, 0.0 updates, 0.0 copies, 0.0 clears, 0.0 command "
+                    "lists");
   CHECK(lines[4] == "d3d11 discards per Present: 0.0 next slice, 0.0 pooled, 0.0 new buffers (0.0 KB); deferred "
                     "0.0, 0.0, 1.9 (7.4 KB)");
   CHECK(lines[5] == "d3d11 state per Present: 1.7 repeated calls (IASetInputLayout 1.5, OMSetBlendState 0.2), "
@@ -286,6 +288,80 @@ TestSkippedDraws() {
                                  "state)");
 }
 
+/* Spec 05 item 95: the work line per device: a device's calls and work, the devices in order,
+   work with no device call running, devices 8 and after in one slot; the other lines use the sum. */
+void
+TestDeviceWork() {
+  CHECK_EQ(D11WorkSlot(0), 0u);
+  CHECK_EQ(D11WorkSlot(7), 7u);
+  CHECK_EQ(D11WorkSlot(8), 8u);
+  CHECK_EQ(D11WorkSlot(40), 8u);
+  CHECK(D11WorkSlotName(0) == "no device");
+  CHECK(D11WorkSlotName(2) == "device 2");
+  CHECK(D11WorkSlotName(8) == "device 8+");
+
+  D11CallTable table;
+  table.startIfIdle(kSecond);
+  for (int i = 0; i < 10; i++)
+    table.countPresent();
+  // device 1 presents: 40 draws; device 2 decodes: 1150 calls, 50 copies and 30 maps, no draw
+  table.work(1).draws = 40;
+  for (int i = 0; i < 1150; i++)
+    table.countDevice(2);
+  table.work(2).copies = 50;
+  table.work(2).map_other = 30;
+  table.work(2).discards[0][unsigned(DiscardOutcome::Pooled)] = 20;
+  table.work(1).discards[0][unsigned(DiscardOutcome::Pooled)] = 10;
+  table.work(0).clears = 10;   // no device call running
+  table.work(12).updates = 20; // device 12: the last slot
+  auto lines = table.takeReport(11 * kSecond, D11Passes{}, 1, 1);
+  // summary, no top line (no call counted), four work lines, six more per-Present lines
+  CHECK_EQ(lines.size(), 1u + 4 + 6);
+  if (lines.size() != 11)
+    return;
+  CHECK(lines[1] == "d3d11 work per Present, no device (0 calls/s): 0.0 draws (0.0 indirect), 0.0 dispatches, maps "
+                    "0.0 discard / 0.0 no-overwrite / 0.0 other, 0.0 updates, 0.0 copies, 1.0 clears, 0.0 command "
+                    "lists");
+  CHECK(lines[2] == "d3d11 work per Present, device 1 (0 calls/s): 4.0 draws (0.0 indirect), 0.0 dispatches, maps "
+                    "0.0 discard / 0.0 no-overwrite / 0.0 other, 0.0 updates, 0.0 copies, 0.0 clears, 0.0 command "
+                    "lists");
+  CHECK(lines[3] == "d3d11 work per Present, device 2 (115 calls/s): 0.0 draws (0.0 indirect), 0.0 dispatches, maps "
+                    "0.0 discard / 0.0 no-overwrite / 3.0 other, 0.0 updates, 5.0 copies, 0.0 clears, 0.0 command "
+                    "lists");
+  CHECK(lines[4] == "d3d11 work per Present, device 8+ (0 calls/s): 0.0 draws (0.0 indirect), 0.0 dispatches, maps "
+                    "0.0 discard / 0.0 no-overwrite / 0.0 other, 2.0 updates, 0.0 copies, 0.0 clears, 0.0 command "
+                    "lists");
+  // the discards line is the sum of every device's
+  CHECK(lines[5] == "d3d11 discards per Present: 0.0 next slice, 3.0 pooled, 0.0 new buffers (0.0 KB); deferred "
+                    "0.0, 0.0, 0.0 (0.0 KB)");
+
+  // a period with Presents and nothing counted: one line says so; every slot was reset
+  for (int i = 0; i < 10; i++)
+    table.countPresent();
+  auto none = table.takeReport(21 * kSecond, D11Passes{}, 1, 1);
+  CHECK(none.size() > 1 && none[1] == "d3d11 work per Present: none counted");
+  CHECK_EQ(table.work(2).copies, 0u);
+
+  // AddWork covers the arrays as well as the counters
+  D11Work a, b;
+  a.repeated[D11X_Draw] = 2;
+  b.repeated[D11X_Draw] = 3;
+  b.pass_starts[unsigned(PassStart::Copy)] = 4;
+  b.child_inside[1] = 5;
+  b.draws_skipped[unsigned(DrawSkip::InvalidState)] = 6;
+  b.query_parked_ns = 7;
+  b.discard_new_bytes[1] = 8;
+  AddWork(a, b);
+  CHECK_EQ(a.repeated[D11X_Draw], 5u);
+  CHECK_EQ(a.pass_starts[unsigned(PassStart::Copy)], 4u);
+  CHECK_EQ(a.child_inside[1], 5u);
+  CHECK_EQ(a.draws_skipped[unsigned(DrawSkip::InvalidState)], 6u);
+  CHECK_EQ(a.query_parked_ns, 7u);
+  CHECK_EQ(a.discard_new_bytes[1], 8u);
+  CHECK(HasWorkLine(b)); // a skipped draw is on the work line
+  CHECK(!HasWorkLine(D11Work{}));
+}
+
 } // namespace
 
 int
@@ -297,5 +373,6 @@ main() {
   TestQueryAndChildLines();
   TestCap();
   TestSkippedDraws();
+  TestDeviceWork();
   return TestSummary("test_d3d11_call_stats");
 }

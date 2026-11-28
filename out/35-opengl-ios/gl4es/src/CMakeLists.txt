@@ -1,5 +1,5 @@
-# Changed for MYIOSDECK (spec 35 C3, clarification 13, out/35-opengl-ios/CHANGES.md): gl/gl4es_ios.c
-# and gl/gl4es_ios_pixels.c added.
+# Changed for MYIOSDECK (spec 35 C3, clarification 13, item 17, out/35-opengl-ios/CHANGES.md):
+# gl/gl4es_ios.c, gl/gl4es_ios_pixels.c and gl/gl4es_ios_shader.c added.
 # gl4es is MIT (its LICENSE).
 include_directories(util)
 
@@ -7,6 +7,7 @@ include_directories(util)
 SET(GL_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/gl/gl4es_ios.c
     ${CMAKE_CURRENT_SOURCE_DIR}/gl/gl4es_ios_pixels.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/gl/gl4es_ios_shader.c
     ${CMAKE_CURRENT_SOURCE_DIR}/gl/arbconverter.c
 	${CMAKE_CURRENT_SOURCE_DIR}/gl/arbgenerator.c
 	${CMAKE_CURRENT_SOURCE_DIR}/gl/arbhelper.c

@@ -192,5 +192,6 @@ struct oa_api
 };
 
 extern const struct oa_api *oa_api;   /* openal_link.c (the app), or a test's fakes */
+extern uint64_t (*oa_clock)( void );  /* monotonic ns for the 10 s call counts; the tests set their own */
 
 #endif /* OPENAL_API_H */

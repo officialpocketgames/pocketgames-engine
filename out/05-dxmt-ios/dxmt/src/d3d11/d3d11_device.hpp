@@ -1,3 +1,4 @@
+// Changed for MYIOSDECK (spec 05 item 95: the device's number). Upstream: DXMT a3a6e8f, MIT (see LICENSE).
 #pragma once
 
 #include "com/com_guid.hpp"
@@ -63,10 +64,14 @@ public:
   virtual unsigned int GetDirectXVersion() = 0;
 
   d3d11_device_mutex mutex;
+  /* MYIOSDECK spec 05 item 95: this device's number in the process (1, 2, ...), set before its
+     immediate context is made */
+  unsigned d11log_number = 0;
 };
 
+/* MYIOSDECK spec 05 item 95: `number` is the device's number in the process */
 Com<IMTLDXGIDevice> CreateD3D11Device(std::unique_ptr<Device> &&device,
                                       IMTLDXGIAdapter *pAdapter,
                                       D3D_FEATURE_LEVEL FeatureLevel,
-                                      UINT Flags);
+                                      UINT Flags, unsigned number);
 } // namespace dxmt

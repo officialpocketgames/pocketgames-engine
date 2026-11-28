@@ -10,6 +10,10 @@
  * format to be FBO attachable when the destination location is the drawable (the blit then
  * draws into the window's framebuffer, not into an FBO with the texture attached).
  *
+ * Changed for MYIOSDECK (spec 19 A26): the GLSL blitter's P8 palette is a 256x1 2D texture
+ * (sampler2D in the shader, glTexImage2D on GL_TEXTURE_2D), since GLSL ES has no sampler1D; a
+ * blitter program that fails to link is logged once per colour fixup (blitter_link_log.h).
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -38,6 +42,7 @@
 
 #include "wined3d_private.h"
 #include "wined3d_gl.h"
+#include "blitter_link_log.h"  /* MYIOSDECK (spec 19 A26) */
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3d_shader);
 WINE_DECLARE_DEBUG_CHANNEL(d3d);
@@ -12213,7 +12218,9 @@ static void glsl_blitter_generate_p8_shader(struct wined3d_string_buffer *buffer
         const struct wined3d_gl_info *gl_info, const struct glsl_blitter_args *args,
         const char *output, const char *tex_type, const char *swizzle)
 {
-    shader_addline(buffer, "uniform sampler1D sampler_palette;\n");
+    /* MYIOSDECK (spec 19 A26): a 256x1 2D texture, not a 1D one (GLSL ES has no sampler1D); the
+     * colour-key variant is this generator too */
+    shader_addline(buffer, "uniform sampler2D sampler_palette;\n");
     shader_addline(buffer, "\nvoid main()\n{\n");
     /* The alpha-component contains the palette index. */
     shader_addline(buffer, "    float index = texture%s(sampler, out_texcoord.%s).%c;\n",
@@ -12222,8 +12229,8 @@ static void glsl_blitter_generate_p8_shader(struct wined3d_string_buffer *buffer
     /* Scale the index by 255/256 and add a bias of 0.5 in order to sample in
      * the middle. */
     shader_addline(buffer, "    index = (index * 255.0 + 0.5) / 256.0;\n");
-    shader_addline(buffer, "    %s = texture%s(sampler_palette, index);\n",
-            output, needs_legacy_glsl_syntax(gl_info) ? "1D" : "");
+    shader_addline(buffer, "    %s = texture%s(sampler_palette, vec2(index, 0.5));\n",
+            output, needs_legacy_glsl_syntax(gl_info) ? "2D" : "");
     if (args->use_colour_key)
         shader_glsl_generate_colour_key_test(buffer, output, "colour_key.low", "colour_key.high");
     shader_addline(buffer, "}\n");
@@ -12557,6 +12564,28 @@ static void glsl_blitter_generate_plain_shader(struct wined3d_string_buffer *buf
     shader_addline(buffer, "}\n");
 }
 
+/* MYIOSDECK (spec 19 A26): a blitter program that doesn't link is otherwise only in the trace
+ * channels; log it once per colour fixup per process, with the link log's first line */
+static LONG blitter_link_failures_logged;
+
+/* Context activation is done by the caller. */
+static void log_blitter_link_failure(const struct wined3d_gl_info *gl_info, GLuint program,
+        enum complex_fixup complex_fixup)
+{
+    LONG bit = (LONG)blitter_link_log_bit(complex_fixup);
+    char line[BLITTER_LINK_LOG_LINE_SIZE], *log = NULL;
+    GLint length = 0;
+
+    if (InterlockedOr(&blitter_link_failures_logged, bit) & bit)
+        return;
+    GL_EXTCALL(glGetProgramiv(program, GL_INFO_LOG_LENGTH, &length));
+    if (length > 1 && (log = calloc(1, length + 1)))
+        GL_EXTCALL(glGetProgramInfoLog(program, length, NULL, log));
+    blitter_link_log_first_line(log, line, sizeof(line));
+    MESSAGE(BLITTER_LINK_LOG_FORMAT, blitter_link_log_fixup_name(complex_fixup), line);
+    free(log);
+}
+
 /* Context activation is done by the caller. */
 static GLuint glsl_blitter_generate_program(struct wined3d_glsl_blitter *blitter,
         const struct wined3d_gl_info *gl_info, const struct glsl_blitter_args *args)
@@ -12583,6 +12612,7 @@ static GLuint glsl_blitter_generate_program(struct wined3d_glsl_blitter *blitter
     struct wined3d_string_buffer *buffer, *output;
     GLuint program, vshader_id, fshader_id;
     const char *tex_type = NULL, *swizzle = NULL, *ptr;
+    GLint link_status = 0;  /* MYIOSDECK (spec 19 A26) */
     unsigned int i;
     GLint loc;
 
@@ -12673,6 +12703,10 @@ static GLuint glsl_blitter_generate_program(struct wined3d_glsl_blitter *blitter
     print_glsl_info_log(gl_info, fshader_id, FALSE);
     GL_EXTCALL(glLinkProgram(program));
     shader_glsl_validate_link(gl_info, program);
+    /* MYIOSDECK (spec 19 A26) */
+    GL_EXTCALL(glGetProgramiv(program, GL_LINK_STATUS, &link_status));
+    if (!link_status)
+        log_blitter_link_failure(gl_info, program, complex_fixup);
 
     GL_EXTCALL(glUseProgram(program));
     loc = GL_EXTCALL(glGetUniformLocation(program, "sampler"));
@@ -12698,18 +12732,22 @@ static void glsl_blitter_upload_palette(struct wined3d_glsl_blitter *blitter,
     if (!blitter->palette_texture)
         gl_info->gl_ops.gl.p_glGenTextures(1, &blitter->palette_texture);
 
+    /* MYIOSDECK (spec 19 A26): a 256x1 (1x1 without a palette) 2D texture, bound through
+     * wined3d_context_gl_bind_texture so the unit's tracked target is GL_TEXTURE_2D (a later
+     * draw with nothing on unit 1 then puts the dummy texture back instead of sampling this) */
     wined3d_context_gl_active_texture(context_gl, gl_info, 1);
-    gl_info->gl_ops.gl.p_glBindTexture(GL_TEXTURE_1D, blitter->palette_texture);
-    gl_info->gl_ops.gl.p_glTexParameteri(GL_TEXTURE_1D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    gl_info->gl_ops.gl.p_glTexParameteri(GL_TEXTURE_1D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    gl_info->gl_ops.gl.p_glTexParameteri(GL_TEXTURE_1D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    wined3d_context_gl_bind_texture(context_gl, GL_TEXTURE_2D, blitter->palette_texture);
+    gl_info->gl_ops.gl.p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    gl_info->gl_ops.gl.p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gl_info->gl_ops.gl.p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl_info->gl_ops.gl.p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
     GL_EXTCALL(glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0));
     checkGLcall("glBindBuffer");
 
     if (palette)
     {
-        gl_info->gl_ops.gl.p_glTexImage1D(GL_TEXTURE_1D, 0, GL_RGB, 256, 0, GL_BGRA,
+        gl_info->gl_ops.gl.p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 256, 1, 0, GL_BGRA,
                 GL_UNSIGNED_INT_8_8_8_8_REV, palette->colors);
     }
     else
@@ -12717,9 +12755,10 @@ static void glsl_blitter_upload_palette(struct wined3d_glsl_blitter *blitter,
         static const DWORD black;
 
         FIXME("P8 texture loaded without a palette.\n");
-        gl_info->gl_ops.gl.p_glTexImage1D(GL_TEXTURE_1D, 0, GL_RGB, 1, 0, GL_BGRA,
+        gl_info->gl_ops.gl.p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 1, 1, 0, GL_BGRA,
                 GL_UNSIGNED_INT_8_8_8_8_REV, &black);
     }
+    checkGLcall("palette upload");
 
     wined3d_context_gl_active_texture(context_gl, gl_info, 0);
 }

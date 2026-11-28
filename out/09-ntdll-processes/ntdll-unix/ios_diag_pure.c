@@ -90,21 +90,40 @@ static void count_path( struct ios_lookup_stats *stats, const char *path, unsign
     p->status = status;
 }
 
-int ios_lookup_note( struct ios_lookup_stats *stats, uint64_t now_ms, const char *path,
-                     unsigned int status, char *line, size_t len )
+static const char * const lookup_api_names[IOS_LOOKUP_APIS] =
 {
-    int ret = 0, top[3], n, i, pos;
+    "NtQueryAttributesFile", "NtQueryFullAttributesFile", "NtOpenFile", "NtCreateFile"
+};
+
+int ios_lookup_note( struct ios_lookup_stats *stats, uint64_t now_ms, const char *path,
+                     unsigned int status, int api, unsigned int us, char *line, size_t len )
+{
+    int ret = 0, top[3], n, i, pos, sep = 0;
 
     if (stats->start_ms && now_ms - stats->start_ms >= IOS_LOOKUP_WINDOW_MS)
     {
         if (stats->count > IOS_LOOKUP_LIMIT && len)
         {
+            uint64_t secs_x10 = (now_ms - stats->start_ms) / 100;   /* tenths of a second */
+
+            if (!secs_x10) secs_x10 = 1;
             n = ios_lookup_top3( stats, top );
             pos = snprintf( line, len, "%u lookups in 10 s; most often:", stats->count );
             for (i = 0; i < n && pos > 0 && (size_t)pos < len; i++)
                 pos += snprintf( line + pos, len - pos, "%s %s (%u times, %#x)", i ? "," : "",
                                  stats->paths[top[i]].path, stats->paths[top[i]].count,
                                  stats->paths[top[i]].status );
+            /* round 8 item 12: each call's rate, average time and misses */
+            for (i = 0; i < IOS_LOOKUP_APIS && pos > 0 && (size_t)pos < len; i++)
+            {
+                const struct ios_lookup_api_stats *a = &stats->apis[i];
+
+                if (!a->count) continue;
+                pos += snprintf( line + pos, len - pos, "%s %s %llu/s %llu us %u%% missed",
+                                 sep++ ? "," : ";", lookup_api_names[i],
+                                 (unsigned long long)(a->count * 10ull / secs_x10),
+                                 (unsigned long long)(a->total_us / a->count), a->misses * 100 / a->count );
+            }
             ret = 1;
         }
         stats->start_ms = 0;
@@ -114,8 +133,15 @@ int ios_lookup_note( struct ios_lookup_stats *stats, uint64_t now_ms, const char
         stats->start_ms = now_ms;
         stats->count = 0;
         stats->used = 0;
+        memset( stats->apis, 0, sizeof(stats->apis) );
     }
     stats->count++;
     count_path( stats, path ? path : "", status );
+    if (api >= 0 && api < IOS_LOOKUP_APIS)
+    {
+        stats->apis[api].count++;
+        stats->apis[api].total_us += us;
+        if (status == 0xc0000034 || status == 0xc000003a) stats->apis[api].misses++;
+    }
     return ret;
 }

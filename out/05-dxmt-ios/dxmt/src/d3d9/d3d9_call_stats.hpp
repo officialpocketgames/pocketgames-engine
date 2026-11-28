@@ -92,18 +92,25 @@ Checked(Body &&body, unsigned method, NullOut &&null_out, Args &&args) {
 /* Clarification 8: CreateVertexShader / CreatePixelShader. A failure goes to its own log
    (ShaderFailLog: each in full up to 10, then counted) instead of the limiter, with `version`
    (a std::string, built only for a failure). Written as
-     return D9_CHECKED_SHADER_BEGIN { ...the body... } D9_CHECKED_SHADER_END(label, method, pixel, null_out, version); */
+     return D9_CHECKED_SHADER_BEGIN { ...the body... } D9_CHECKED_SHADER_END(label, method, pixel, null_out, version,
+                                                                             token);
+   Clarification 11: a shader created counts under `token`, its bytecode's version word
+   (d9caps::ShaderCounts, NoteShaderCreated). */
 namespace dxmt::d9fail {
 ShaderFailLog &ProcessShaderLog(bool pixel);
+/* Clarification 11: count a shader created, and write the summary when it is due. */
+void NoteShaderCreated(uint32_t token);
 
 template <typename Body, typename NullOut, typename Version>
 inline auto
-CheckedShader(Body &&body, unsigned method, bool pixel, NullOut &&null_out, Version &&version) {
+CheckedShader(Body &&body, unsigned method, bool pixel, NullOut &&null_out, Version &&version, uint32_t token) {
   auto hr = body();
   const bool failed = int32_t(hr) < 0;
   const bool null = !failed && null_out();
-  if (likely(!failed && !null))
+  if (likely(!failed && !null)) {
+    NoteShaderCreated(token);
     return hr;
+  }
   std::string line = ProcessShaderLog(pixel).take(::dxmt::d9cs::kD9CallNames[method], int32_t(hr), null, version(), NowNs());
   if (!line.empty())
     Write(line);
@@ -113,9 +120,34 @@ CheckedShader(Body &&body, unsigned method, bool pixel, NullOut &&null_out, Vers
 } // namespace dxmt::d9fail
 
 #define D9_CHECKED_SHADER_BEGIN ::dxmt::d9fail::CheckedShader([&]() -> HRESULT
-#define D9_CHECKED_SHADER_END(label, method, pixel, null_out, version)                                                 \
+#define D9_CHECKED_SHADER_END(label, method, pixel, null_out, version, token)                                          \
   , ::dxmt::d9cs::D9C_##label##_##method, (pixel), [&]() -> bool { return (null_out); },                              \
-      [&]() -> std::string { return (version); })
+      [&]() -> std::string { return (version); }, uint32_t(token))
+
+/* Clarification 11: CheckDeviceFormat, CheckDeviceMultiSampleType, CheckDepthStencilMatch and
+   CheckDeviceFormatConversion. The body runs in a lambda; an answer other than D3D_OK goes to
+   the capability-check log (d9caps::CheckLog: each distinct one once, the first 20 in full, then
+   counted every 10 s), with `args` (a std::string, built only then). Written as
+     D9_CALL(label, method);
+     return D9_ANSWER_BEGIN { ...the body... } D9_ANSWER_END(label, method, args); */
+namespace dxmt::d9fail {
+/* Clarification 11: write the line for a non-OK answer, if it is to be written. */
+void NoteCheckAnswer(const char *name, int32_t hr, const std::string &args);
+
+template <typename Body, typename Args>
+inline auto
+Answered(Body &&body, unsigned method, Args &&args) {
+  auto hr = body();
+  if (likely(hr == 0))
+    return hr;
+  NoteCheckAnswer(::dxmt::d9cs::kD9CallNames[method], int32_t(hr), args());
+  return hr;
+}
+} // namespace dxmt::d9fail
+
+#define D9_ANSWER_BEGIN ::dxmt::d9fail::Answered([&]() -> HRESULT
+#define D9_ANSWER_END(label, method, args)                                                                             \
+  , ::dxmt::d9cs::D9C_##label##_##method, [&]() -> std::string { return (args); })
 
 #define D9_CHECKED_BEGIN ::dxmt::d9fail::Checked([&]() -> HRESULT
 #define D9_CHECKED_END(label, method, null_out, args)                                                                  \

@@ -5,10 +5,13 @@
 // Changed for MYIOSDECK (spec 07): see out/05-dxmt-ios/CHANGES.md, section "spec 07".
 // Changed for MYIOSDECK (spec 33): the ios_wow_native build; see out/05-dxmt-ios/CHANGES.md, section "spec 33".
 // Changed for MYIOSDECK (spec 07 clarification 8): the adapter identity, NVIDIA by default.
+// Changed for MYIOSDECK (spec 07 clarification 11): the Check* answers other than D3D_OK and the
+// first GetDeviceCaps are logged.
 #include "d3d9_interface.hpp"
 
 #include "Metal.hpp"
 #include "d3d9_adapter_identity.hpp" // MYIOSDECK spec 07 clarification 8
+#include "d3d9_caps_log.hpp"         // MYIOSDECK spec 07 clarification 11
 #include "d3d9_device.hpp"
 #include "d3d9_format.hpp"
 #include "dxmt_format.hpp"
@@ -19,6 +22,7 @@
 #include "wsi_monitor.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <tuple>
@@ -394,6 +398,7 @@ MTLD3D9Interface::CheckDeviceFormat(
     D3DFORMAT CheckFormat
 ) {
   D9_CALL(IDirect3D9, CheckDeviceFormat);
+  return D9_ANSWER_BEGIN { // MYIOSDECK spec 07 clarification 11
   if (Adapter >= m_adapterCount)
     return D3DERR_INVALIDCALL;
 
@@ -587,14 +592,17 @@ MTLD3D9Interface::CheckDeviceFormat(
   default:
     return D3DERR_INVALIDCALL;
   }
+  } D9_ANSWER_END(IDirect3D9, CheckDeviceFormat,
+                  d9caps::FormatCheckArgs(Adapter, DeviceType, AdapterFormat, Usage, RType, CheckFormat)); // MYIOSDECK spec 07 clarification 11
 }
 
 HRESULT STDMETHODCALLTYPE
 MTLD3D9Interface::CheckDeviceMultiSampleType(
-    UINT Adapter, D3DDEVTYPE DeviceType, D3DFORMAT SurfaceFormat, BOOL, D3DMULTISAMPLE_TYPE MultiSampleType,
+    UINT Adapter, D3DDEVTYPE DeviceType, D3DFORMAT SurfaceFormat, BOOL Windowed, D3DMULTISAMPLE_TYPE MultiSampleType,
     DWORD *pQualityLevels
 ) {
   D9_CALL(IDirect3D9, CheckDeviceMultiSampleType);
+  return D9_ANSWER_BEGIN { // MYIOSDECK spec 07 clarification 11
   if (Adapter >= m_adapterCount)
     return D3DERR_INVALIDCALL;
   if (DeviceType != D3DDEVTYPE_HAL)
@@ -663,6 +671,8 @@ MTLD3D9Interface::CheckDeviceMultiSampleType(
       *pQualityLevels = 1;
   }
   return hr;
+  } D9_ANSWER_END(IDirect3D9, CheckDeviceMultiSampleType,
+                  d9caps::MultiSampleArgs(Adapter, DeviceType, SurfaceFormat, Windowed != FALSE, MultiSampleType)); // MYIOSDECK spec 07 clarification 11
 }
 
 HRESULT STDMETHODCALLTYPE
@@ -671,6 +681,7 @@ MTLD3D9Interface::CheckDepthStencilMatch(
     D3DFORMAT DepthStencilFormat
 ) {
   D9_CALL(IDirect3D9, CheckDepthStencilMatch);
+  return D9_ANSWER_BEGIN { // MYIOSDECK spec 07 clarification 11
   if (Adapter >= m_adapterCount)
     return D3DERR_INVALIDCALL;
   if (DeviceType != D3DDEVTYPE_HAL)
@@ -688,6 +699,8 @@ MTLD3D9Interface::CheckDepthStencilMatch(
   return ((isColorRTFormat(RenderTargetFormat) || IsNullFormat(RenderTargetFormat)) && isDSFormat(DepthStencilFormat))
              ? D3D_OK
              : D3DERR_NOTAVAILABLE;
+  } D9_ANSWER_END(IDirect3D9, CheckDepthStencilMatch,
+                  d9caps::DepthMatchArgs(Adapter, DeviceType, AdapterFormat, RenderTargetFormat, DepthStencilFormat)); // MYIOSDECK spec 07 clarification 11
 }
 
 HRESULT STDMETHODCALLTYPE
@@ -695,6 +708,7 @@ MTLD3D9Interface::CheckDeviceFormatConversion(
     UINT Adapter, D3DDEVTYPE DeviceType, D3DFORMAT SourceFormat, D3DFORMAT TargetFormat
 ) {
   D9_CALL(IDirect3D9, CheckDeviceFormatConversion);
+  return D9_ANSWER_BEGIN { // MYIOSDECK spec 07 clarification 11
   if (Adapter >= m_adapterCount)
     return D3DERR_INVALIDCALL;
   if (DeviceType != D3DDEVTYPE_HAL)
@@ -718,6 +732,8 @@ MTLD3D9Interface::CheckDeviceFormatConversion(
   if (!src_blittable || !isColorRTFormat(TargetFormat))
     return D3DERR_NOTAVAILABLE;
   return D3D_OK;
+  } D9_ANSWER_END(IDirect3D9, CheckDeviceFormatConversion,
+                  d9caps::ConversionArgs(Adapter, DeviceType, SourceFormat, TargetFormat)); // MYIOSDECK spec 07 clarification 11
 }
 
 HRESULT STDMETHODCALLTYPE
@@ -977,6 +993,14 @@ MTLD3D9Interface::GetDeviceCaps(UINT Adapter, D3DDEVTYPE DeviceType, D3DCAPS9 *p
   pCaps->MasterAdapterOrdinal = 0;
   pCaps->AdapterOrdinalInGroup = 0;
   pCaps->NumberOfAdaptersInGroup = 1;
+
+  // MYIOSDECK spec 07 clarification 11: the caps that decide a game's shader path, once per
+  // process, at the first GetDeviceCaps that succeeds (the device's GetDeviceCaps comes here too).
+  static std::atomic<bool> caps_logged{false};
+  if (!caps_logged.exchange(true)) {
+    for (const auto &line : d9caps::CapsLines(d9caps::CapsOf(*pCaps)))
+      Logger::info(line);
+  }
 
   return D3D_OK;
 }

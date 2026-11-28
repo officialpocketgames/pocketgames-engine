@@ -2,7 +2,7 @@
 // Copyright (c) 2026 the MYIOSDECK author
 //
 // Spec 05 clarification 63: the call-statistics switch, the one counter table, the period clock
-// and the report (see d3d11_call_stats.hpp).
+// and the report (see d3d11_call_stats.hpp). Spec 05 item 95: the work per device.
 
 #include "d3d11_call_stats.hpp"
 
@@ -94,7 +94,12 @@ AddTicks(unsigned id, uint64_t ticks) {
 
 D11Work &
 Work() {
-  return g_table.work();
+  return g_table.work(t_current_device); // spec 05 item 95
+}
+
+void
+NoteDeviceCall(unsigned device) {
+  g_table.countDevice(device);
 }
 
 void

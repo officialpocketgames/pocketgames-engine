@@ -1,4 +1,5 @@
 /* Changed for MYIOSDECK (spec 33 B3: the ios_wow_native build's threads). Upstream: DXMT a3a6e8f, MIT (see LICENSE). */
+/* Changed for MYIOSDECK (spec 07 clarification 10: a thread holds its module while it runs; is_current). */
 /*
  * This file is part of DXMT, Copyright (c) 2023 Feifan He
  *
@@ -56,11 +57,22 @@ public:
     // Reference for the thread function
     this->incRef();
 
+    /* MYIOSDECK spec 07 clarification 10: the thread holds the module its code is in while it
+       runs and lets go as it ends (FreeLibraryAndExitThread). A program that unloads the DLL
+       while one still runs (a device it never released) leaves the code mapped instead of the
+       thread running into an unmapped image. */
+    if (!::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                              reinterpret_cast<LPCWSTR>(&ThreadFn::threadProc), &m_module))
+      m_module = nullptr;
+
     m_handle = ::CreateThread(nullptr, 0x100000, ThreadFn::threadProc, this,
                               STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
 
-    if (m_handle == nullptr)
+    if (m_handle == nullptr) {
+      if (m_module)
+        ::FreeLibrary(m_module);
       throw MTLD3DError("Failed to create thread");
+    }
   }
 
   ~ThreadFn() {
@@ -81,6 +93,11 @@ public:
 
   bool joinable() const { return m_handle != nullptr; }
 
+  /* MYIOSDECK spec 07 clarification 10: the calling thread is this one (it can't join itself) */
+  bool is_current() const {
+    return m_handle != nullptr && ::GetThreadId(m_handle) == ::GetCurrentThreadId();
+  }
+
   void set_priority(ThreadPriority priority) {
     int32_t value;
     switch (priority) {
@@ -98,11 +115,15 @@ public:
 private:
   Proc m_proc;
   HANDLE m_handle;
+  HMODULE m_module = nullptr; /* MYIOSDECK spec 07 clarification 10 */
 
   static DWORD WINAPI threadProc(void *arg) {
     auto thread = reinterpret_cast<ThreadFn *>(arg);
+    HMODULE module = thread->m_module; /* read before decRef may free `thread` */
     thread->m_proc();
     thread->decRef();
+    if (module)
+      ::FreeLibraryAndExitThread(module, 0); /* spec 07 clarification 10: never returns */
     return 0;
   }
 };
@@ -133,6 +154,8 @@ public:
   void join() { m_thread->join(); }
 
   bool joinable() const { return m_thread != nullptr && m_thread->joinable(); }
+
+  bool is_current() const { return m_thread != nullptr && m_thread->is_current(); } /* spec 07 cl. 10 */
 
   void set_priority(ThreadPriority priority) {
     m_thread->set_priority(priority);
@@ -329,6 +352,9 @@ private:
 #else
 class thread : public std::thread {
 public:
+  /* MYIOSDECK spec 07 clarification 10: the calling thread is this one (it can't join itself) */
+  bool is_current() const { return joinable() && get_id() == std::this_thread::get_id(); }
+
 #ifdef DXMT_IOS_WOW_NATIVE
   /* MYIOSDECK spec 33 B3: a plain pthread, marked native (it never calls a Wine function and
      never allocates memory the program sees) and at QoS user-interactive before it runs. */

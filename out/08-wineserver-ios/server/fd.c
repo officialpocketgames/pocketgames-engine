@@ -1127,6 +1127,8 @@ void main_loop(void)
 
     while (active_users && !ios_should_leave_loop())
     {
+        ios_wd_loop_turn();  /* clarification 13: the watchdog sees the loop turn */
+
         /* 1. expired timers, and the time to the next one */
         timeout = get_next_timeout( &ts );
         if (!active_users) break;  /* last user removed by a timeout */

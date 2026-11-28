@@ -3,12 +3,14 @@
 //
 // Spec 35 Part D3, D4, D6 and H: pgl's display, contexts, drawables' attachments, GL function
 // lookup and clean-up, on ANGLE's EGL and gl4es. The Metal side (device, present ring, layer)
-// is pgl_present.m.
+// is pgl_present.m. Item 16: drawable locks that record their holder, and timed ones in the end
+// and release paths.
 
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "pgl_internal.h"
 #include "gl4esinit.h"
@@ -90,6 +92,11 @@ static struct pgl_registry registry;
 
 static _Thread_local pgl_context *tls_context;
 static _Thread_local pgl_drawable *tls_draw;
+
+/* item 16: the locks the calling thread holds. A unix call that faults returns through ntdll's
+ * recovery, past every unlock on its way out, so these stay set (pgl_unix_call_begin). */
+static _Thread_local pgl_drawable *tls_held;
+static _Thread_local struct pgl_group *tls_group;
 
 pgl_context *pgl_thread_context( void )
 {
@@ -313,12 +320,14 @@ struct pgl_group *pgl_group_enter( void )
     if (!g || atomic_load( &g->members ) < 2) return NULL;
     atomic_fetch_add( &g->refs, 1 );
     pthread_mutex_lock( &g->lock );
+    tls_group = g;
     return g;
 }
 
 void pgl_group_leave( struct pgl_group *g )
 {
     if (!g) return;
+    tls_group = NULL;
     pthread_mutex_unlock( &g->lock );
     group_release( g );
 }
@@ -439,6 +448,97 @@ int pgl_make_current( pgl_context *ctx, pgl_drawable *draw )
     return 1;
 }
 
+/* ---------------------------------------------------------------- item 16: drawable locks */
+
+/* how long the end and release paths wait for a drawable's lock before they skip the drawable */
+#define PGL_LOCK_WAIT_MS 500
+
+static void lock_taken( pgl_drawable *d, const char *where )
+{
+    atomic_store_explicit( &d->held_by, (uintptr_t)pthread_self(), memory_order_relaxed );
+    atomic_store_explicit( &d->held_in, where, memory_order_relaxed );
+    tls_held = d;
+}
+
+void pgl_drawable_lock( pgl_drawable *d, const char *where )
+{
+    pthread_mutex_lock( &d->lock );
+    lock_taken( d, where );
+}
+
+void pgl_drawable_unlock( pgl_drawable *d )
+{
+    if (tls_held == d) tls_held = NULL;
+    atomic_store_explicit( &d->held_in, NULL, memory_order_relaxed );
+    atomic_store_explicit( &d->held_by, 0, memory_order_relaxed );
+    pthread_mutex_unlock( &d->lock );
+}
+
+static long long elapsed_ms( const struct timespec *since )
+{
+    struct timespec now;
+
+    clock_gettime( CLOCK_MONOTONIC, &now );
+    return (now.tv_sec - since->tv_sec) * 1000LL + (now.tv_nsec - since->tv_nsec) / 1000000;
+}
+
+/* The end and release paths' lock (16.2): a timed try, so a lock a faulted call left held can't
+ * stop the program's end. Returns 1 with the lock held; 0, logged, when it stayed held for
+ * PGL_LOCK_WAIT_MS, or at once when the calling thread itself holds it (no pgl function takes
+ * a drawable's lock twice: only a call that faulted leaves it so). Each caller counts its own
+ * skips in *rare (pgl_log_rare); NULL logs every one. Darwin has no pthread_mutex_timedlock: a
+ * try every millisecond. */
+static int drawable_lock_timed( pgl_drawable *d, const char *where, _Atomic uint64_t *rare )
+{
+    static const struct timespec pause = { 0, 1000000 };
+    struct timespec start;
+    long long waited = 0;
+    const char *in;
+    uintptr_t by;
+    char line[400];
+
+    if (atomic_load_explicit( &d->held_by, memory_order_relaxed ) != (uintptr_t)pthread_self())
+    {
+        clock_gettime( CLOCK_MONOTONIC, &start );
+        for (;;)
+        {
+            if (!pthread_mutex_trylock( &d->lock ))
+            {
+                lock_taken( d, where );
+                return 1;
+            }
+            if ((waited = elapsed_ms( &start )) >= PGL_LOCK_WAIT_MS) break;
+            nanosleep( &pause, NULL );
+        }
+    }
+    in = atomic_load_explicit( &d->held_in, memory_order_relaxed );
+    by = atomic_load_explicit( &d->held_by, memory_order_relaxed );
+    snprintf( line, sizeof(line), "[opengl] pgl: %s skips drawable %p: its lock is held by %s on thread %#llx%s "
+              "(%lld ms waited); a unix call that faulted there leaves it held", where, (void *)d,
+              in ? in : "an unknown caller", (unsigned long long)by,
+              by == (uintptr_t)pthread_self() ? " (this one)" : "", waited );
+    if (rare) pgl_log_rare( rare, "%s", line );
+    else pgl_log( "%s", line );
+    return 0;
+}
+
+void pgl_unix_call_begin( void )
+{
+    static _Atomic int logged;
+    pgl_drawable *d = tls_held;
+    const char *in;
+
+    if ((!d && !tls_group) || atomic_load_explicit( &logged, memory_order_relaxed ) || atomic_exchange( &logged, 1 ))
+        return;
+    if (d)
+    {
+        in = atomic_load_explicit( &d->held_in, memory_order_relaxed );
+        pgl_log( "[opengl] pgl: a unix call faulted in %s with drawable %p's lock held: the lock stays held, "
+                 "and pgl's end and release paths skip that drawable", in ? in : "pgl", (void *)d );
+    }
+    else pgl_log( "[opengl] pgl: a unix call faulted with its share group's lock held: the lock stays held" );
+}
+
 /* ---------------------------------------------------------------- D4 */
 
 pgl_drawable *pgl_drawable_create( uint64_t hwnd, unsigned int config, int width, int height, const void *owner )
@@ -464,10 +564,13 @@ void pgl_drawable_add_ref( pgl_drawable *d )
 
 void pgl_drawable_release( pgl_drawable *d )
 {
+    static _Atomic uint64_t skipped;
+
     if (!d || atomic_fetch_sub( &d->refs, 1 ) != 1) return;
 
     registry_remove( &d->owned );
-    pthread_mutex_lock( &d->lock );
+    /* 16.2: a lock still held now was left by a call that faulted: the drawable is never freed */
+    if (!drawable_lock_timed( d, __func__, &skipped )) return;
     if (d->attached && !d->dead)
     {
         /* its context frees the FBO when it goes */
@@ -475,7 +578,7 @@ void pgl_drawable_release( pgl_drawable *d )
         pgl_log_rare( &leaks, "[opengl] pgl: drawable %p released with its attachments", (void *)d );
     }
     if (d->present) pgl_present_destroy( d );
-    pthread_mutex_unlock( &d->lock );
+    pgl_drawable_unlock( d );
     pthread_mutex_destroy( &d->lock );
     free( d );
 }
@@ -566,10 +669,10 @@ int pgl_pbuffer_bind( pgl_drawable *d, const struct pgl_pbuffer_texture *tex, un
     if (source == PGL_GL_NONE) return 1;   /* the copy is the binding: nothing to release */
     if (!d || !ctx || ctx->dead || !have_fbo_funcs()) return 0;
 
-    pthread_mutex_lock( &d->lock );
+    pgl_drawable_lock( d, __func__ );
     if (d->attached && d->attached->group != ctx->group)
     {
-        pthread_mutex_unlock( &d->lock );
+        pgl_drawable_unlock( d );
         pgl_log_rare( &unshared, "[opengl] pgl: wglBindTexImageARB from a context that shares no lists with the pbuffer's" );
         return 0;
     }
@@ -582,7 +685,7 @@ int pgl_pbuffer_bind( pgl_drawable *d, const struct pgl_pbuffer_texture *tex, un
     req.cube_face = tex->cube_face;
     req.level = tex->level;
     res = pgl_pbuffer_copy( &copy_gl, &req );
-    pthread_mutex_unlock( &d->lock );
+    pgl_drawable_unlock( d );
 
     switch (res)
     {
@@ -641,7 +744,7 @@ unsigned int pgl_drawable_attach( pgl_drawable *d )
     GLuint fbo = 0;
 
     if (!ctx || !have_fbo_funcs()) return 0;
-    pthread_mutex_lock( &d->lock );
+    pgl_drawable_lock( d, __func__ );
     if (d->dead) goto done;
     if (d->attached)
     {
@@ -668,13 +771,25 @@ unsigned int pgl_drawable_attach( pgl_drawable *d )
     fbo = d->fbo;
 
 done:
-    pthread_mutex_unlock( &d->lock );
+    pgl_drawable_unlock( d );
     return fbo;
 }
 
+/* desktop GL's names (GL 3.0 4.4.1, ARB_framebuffer_object) for gl4es's calls; ES 2.0's headers
+ * have them only with _ANGLE */
+#define PGL_GL_READ_FRAMEBUFFER         0x8CA8
+#define PGL_GL_DRAW_FRAMEBUFFER         0x8CA9
+#define PGL_GL_READ_FRAMEBUFFER_BINDING 0x8CAA
+#define PGL_GL_DRAW_FRAMEBUFFER_BINDING 0x8CA6
+
 void pgl_drawable_detach( pgl_drawable *d )
 {
-    pthread_mutex_lock( &d->lock );
+    static _Atomic uint64_t skipped;
+    GLint draw = 0, read = 0;
+
+    /* 16.2: a release path (win32u's set_context(NULL), also at a thread's end): skipped when a
+     * faulted call left the lock held; the attachments stay, and go with the context */
+    if (!drawable_lock_timed( d, __func__, &skipped )) return;
     if (d->attached && !d->dead)
     {
         if (d->attached != tls_context)
@@ -682,6 +797,12 @@ void pgl_drawable_detach( pgl_drawable *d )
         else
         {
             if (d->present) pgl_present_detach( d );
+            /* item 16: win32u detaches with the drawable's FBO still bound (opengl32's
+             * pop_default_fbo bound it): framebuffer 0 first, as the program would have it */
+            fbo_funcs.GetIntegerv( PGL_GL_DRAW_FRAMEBUFFER_BINDING, &draw );
+            fbo_funcs.GetIntegerv( PGL_GL_READ_FRAMEBUFFER_BINDING, &read );
+            if ((GLuint)draw == d->fbo) fbo_funcs.BindFramebuffer( PGL_GL_DRAW_FRAMEBUFFER, 0 );
+            if ((GLuint)read == d->fbo) fbo_funcs.BindFramebuffer( PGL_GL_READ_FRAMEBUFFER, 0 );
             fbo_funcs.DeleteFramebuffers( 1, &d->fbo );
             fbo_funcs.DeleteRenderbuffers( 1, &d->color_rb );
             if (d->depth_rb) fbo_funcs.DeleteRenderbuffers( 1, &d->depth_rb );
@@ -689,14 +810,14 @@ void pgl_drawable_detach( pgl_drawable *d )
     }
     d->attached = NULL;
     d->fbo = d->color_rb = d->depth_rb = 0;
-    pthread_mutex_unlock( &d->lock );
+    pgl_drawable_unlock( d );
 }
 
 void pgl_drawable_resize( pgl_drawable *d, int width, int height )
 {
     GLint old_fbo = 0;
 
-    pthread_mutex_lock( &d->lock );
+    pgl_drawable_lock( d, __func__ );
     d->width = width > 0 ? width : 1;
     d->height = height > 0 ? height : 1;
     if (d->attached && !d->dead && d->attached == tls_context &&
@@ -707,21 +828,21 @@ void pgl_drawable_resize( pgl_drawable *d, int width, int height )
         size_attachments( d );
         fbo_funcs.BindFramebuffer( GL_FRAMEBUFFER, (GLuint)old_fbo );
     }
-    pthread_mutex_unlock( &d->lock );
+    pgl_drawable_unlock( d );
 }
 
 void pgl_drawable_set_interval( pgl_drawable *d, int interval )
 {
-    pthread_mutex_lock( &d->lock );
+    pgl_drawable_lock( d, __func__ );
     d->interval = interval;
-    pthread_mutex_unlock( &d->lock );
+    pgl_drawable_unlock( d );
 }
 
 int pgl_drawable_swap( pgl_drawable *d, int visible )
 {
     int ret;
 
-    pthread_mutex_lock( &d->lock );
+    pgl_drawable_lock( d, __func__ );
     if (d->dead || !d->hwnd) ret = 1;
     else if (!d->attached || d->attached != tls_context)
     {
@@ -731,15 +852,18 @@ int pgl_drawable_swap( pgl_drawable *d, int visible )
         ret = 1;
     }
     else ret = pgl_present_swap( d, visible );
-    pthread_mutex_unlock( &d->lock );
+    pgl_drawable_unlock( d );
     return ret;
 }
 
+/* a release path (win32u's client surface going): timed (16.2) */
 void pgl_drawable_stop_presenting( pgl_drawable *d )
 {
-    pthread_mutex_lock( &d->lock );
+    static _Atomic uint64_t skipped;
+
+    if (!drawable_lock_timed( d, __func__, &skipped )) return;
     if (d->present) pgl_present_stop( d );
-    pthread_mutex_unlock( &d->lock );
+    pgl_drawable_unlock( d );
 }
 
 /* ---------------------------------------------------------------- D6 */
@@ -854,12 +978,14 @@ void pgl_process_ended( const void *owner, unsigned int *contexts, unsigned int 
             continue;
         }
         pgl_drawable *d = (pgl_drawable *)item;
-        pthread_mutex_lock( &d->lock );
+        /* 16.2: a drawable a faulted call left locked is skipped (each logged), so the end
+         * completes; it stays as it is, out of the registry */
+        if (!drawable_lock_timed( d, __func__, NULL )) continue;
         if (d->present) pgl_present_destroy( d );
         d->attached = NULL;
         d->fbo = d->color_rb = d->depth_rb = 0;
         d->dead = 1;
-        pthread_mutex_unlock( &d->lock );
+        pgl_drawable_unlock( d );
     }
     while ((item = pgl_registry_first( &ctxs )))
     {

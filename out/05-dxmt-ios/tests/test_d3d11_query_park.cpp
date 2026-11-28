@@ -2,6 +2,8 @@
 // Copyright (c) 2026 the MYIOSDECK author
 //
 // Spec 05 round 18 (item 85): a polled Direct3D 11 query parks.
+// Spec 05 item 95: the models name their device (1); a call's inside counts go to its device's work,
+// and the thread's current device is restored when the call ends.
 //   - item 80: the run (dxmt/src/dxmt/dxmt_query_poll.hpp's QueryPollFlow, with a fake clock),
 //     the chunk a query waits for (EventSignalChunk), the park against a fake queue (a real
 //     CpuFence: returns as soon as the chunk completes, after 1 ms when it doesn't), DONOTFLUSH,
@@ -44,7 +46,11 @@ void
 AddTicks(unsigned, uint64_t) {}
 D11Work &
 Work() {
-  return g_fake_table.work();
+  return g_fake_table.work(t_current_device); // spec 05 item 95: the running call's device
+}
+void
+NoteDeviceCall(unsigned device) {
+  g_fake_table.countDevice(device);
 }
 } // namespace dxmt::d11cs
 
@@ -314,10 +320,18 @@ TestEventCache() {
 
 /* Item 81: the immediate context's shape. GetData and Flush count themselves; GetData reaches
    the flush's body, not Flush. */
+/* spec 05 item 95: the number the models' calls name (device 1) */
+const unsigned kModelDevice = 1;
+
 struct ModelContext {
   static constexpr unsigned kD11csBase = kD11IdImmediate;
   bool dirty = true;
   QueryParkInfo info;
+
+  const unsigned *
+  d11csDevice() const {
+    return &kModelDevice;
+  }
 
   bool
   FlushUncounted() {
@@ -359,6 +373,8 @@ TestGetDataCounts() {
 
 /* Item 83: inside and outside child calls */
 struct ModelDevice {
+  unsigned d11log_number = kModelDevice; // spec 05 item 95
+
   void
   CreateBuffer() {
     D11_DEVICE_CALL(CreateBuffer);
@@ -371,13 +387,17 @@ TestInsideCalls() {
   g_fake_table.takeReport(1, D11Passes{}, 1, 1);
   D11_CHILD_CALL(AddRef); // the program's
   D11_CHILD_CALL(Release);
-  CHECK_EQ(Work().child_inside[D11ChildIndex(D11O_Child_AddRef)], 0u);
+  /* spec 05 item 95: inside counts go to the running call's device (1 here) */
+  D11Work &device_work = g_fake_table.work(kModelDevice);
+  CHECK_EQ(device_work.child_inside[D11ChildIndex(D11O_Child_AddRef)], 0u);
   {
-    ContextCall call(kD11IdImmediate + D11X_Draw);
+    ContextCall call(kD11IdImmediate + D11X_Draw, &kModelDevice);
+    CHECK_EQ(t_current_device, kModelDevice);
     D11_CHILD_CALL(AddRef);
     D11_CHILD_CALL(Release);
     D11_CHILD_CALL(QueryInterface);
   }
+  CHECK_EQ(t_current_device, 0u); // the scope restored it
   D11_CHILD_CALL(Release); // after the context call: outside again
   ModelDevice device;
   device.CreateBuffer();
@@ -385,21 +405,24 @@ TestInsideCalls() {
   CHECK_EQ(g_fake_table.countOf(kD11IdOther + D11O_Child_AddRef), 3u);
   CHECK_EQ(g_fake_table.countOf(kD11IdOther + D11O_Child_Release), 3u);
   CHECK_EQ(g_fake_table.countOf(kD11IdOther + D11O_Child_QueryInterface), 2u);
-  CHECK_EQ(Work().child_inside[D11ChildIndex(D11O_Child_AddRef)], 2u);
-  CHECK_EQ(Work().child_inside[D11ChildIndex(D11O_Child_Release)], 1u);
-  CHECK_EQ(Work().child_inside[D11ChildIndex(D11O_Child_QueryInterface)], 1u);
+  CHECK_EQ(device_work.child_inside[D11ChildIndex(D11O_Child_AddRef)], 2u);
+  CHECK_EQ(device_work.child_inside[D11ChildIndex(D11O_Child_Release)], 1u);
+  CHECK_EQ(device_work.child_inside[D11ChildIndex(D11O_Child_QueryInterface)], 1u);
+  CHECK_EQ(g_fake_table.work(0).child_inside[D11ChildIndex(D11O_Child_AddRef)], 0u); // none outside a call
   CHECK_EQ(g_fake_table.countOf(kD11IdDevice + D11D_CreateBuffer), 1u);
   CHECK_EQ(t_current_call, kD11CallCount); // every scope restored it
+  CHECK_EQ(t_current_device, 0u);
   // switch off: nothing counted, nothing inside
   g_level = 0;
   g_fake_table.takeReport(1, D11Passes{}, 1, 1);
   {
-    ContextCall call(kD11IdImmediate + D11X_Draw);
+    ContextCall call(kD11IdImmediate + D11X_Draw, &kModelDevice);
+    CHECK_EQ(t_current_device, 0u); // not set with the switch off
     D11_CHILD_CALL(AddRef);
   }
   device.CreateBuffer();
   CHECK_EQ(g_fake_table.countOf(kD11IdOther + D11O_Child_AddRef), 0u);
-  CHECK_EQ(Work().child_inside[D11ChildIndex(D11O_Child_AddRef)], 0u);
+  CHECK_EQ(device_work.child_inside[D11ChildIndex(D11O_Child_AddRef)], 0u);
   g_level = 1;
 }
 

@@ -68,7 +68,22 @@ struct pgl_drawable
 
     /* D5: the present state (pgl_present.m), created at the first swap */
     void *present;
+
+    /* item 16: who holds lock, for the end and release paths' log when their timed try gives
+     * up (pgl_drawable_lock sets it, pgl_drawable_unlock clears it) */
+    _Atomic(const char *) held_in;   /* the pgl function that took it; NULL: free */
+    _Atomic(uintptr_t) held_by;      /* its thread (pthread_self) */
 };
+
+/* item 16: a drawable's lock, recording where (a function name) and which thread took it */
+void pgl_drawable_lock( pgl_drawable *d, const char *where );
+void pgl_drawable_unlock( pgl_drawable *d );
+
+/* item 16: at the start of every opengl32 unix call (pgl_call_in_pool). A lock the calling
+ * thread still holds then (a drawable's or its share group's) was left by an earlier call that
+ * never came back through pgl: it faulted, and ntdll's recovery returned past the unlock. Logged
+ * once per app. */
+void pgl_unix_call_begin( void );
 
 /* ---- globals (pgl_core.c) ---- */
 extern EGLDisplay pgl_display;

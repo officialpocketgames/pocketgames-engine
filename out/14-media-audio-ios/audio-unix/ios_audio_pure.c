@@ -240,6 +240,7 @@ void ia_mix( struct ia_mixer *m, float *out, uint32_t frames, uint32_t bytes )
         struct ia_shared *s = __atomic_load_n( &m->slots[i], __ATOMIC_ACQUIRE );
         uint64_t need, reads, steps, phase, played, written, avail, take;
         uint32_t rs, bps;
+        float peak;
 
         if (!s || s->format == IA_FMT_NONE || !s->capacity) continue;
         if (!__atomic_load_n( &s->started, __ATOMIC_ACQUIRE )) continue;
@@ -260,6 +261,7 @@ void ia_mix( struct ia_mixer *m, float *out, uint32_t frames, uint32_t bytes )
         avail = written > played ? written - played : 0;
         if (avail > s->capacity) avail = s->capacity;
         take = need < avail ? need : avail;
+        peak = 0.0f;
 
         for (f = 0; f < n; f++)
         {
@@ -273,6 +275,8 @@ void ia_mix( struct ia_mixer *m, float *out, uint32_t frames, uint32_t bytes )
             for (c = 0; c < s->gain_count; c++)
             {
                 float v = sample_at( p + c * bps, s->format );
+                float a = v < 0 ? -v : v;
+                if (a > peak) peak = a;   /* the program's data, before gains (NaN never passes) */
                 l += v * s->gain_l[c];
                 r += v * s->gain_r[c];
             }
@@ -284,6 +288,15 @@ void ia_mix( struct ia_mixer *m, float *out, uint32_t frames, uint32_t bytes )
             else out[f] += 0.5f * (l + r);
         }
         __atomic_store_n( &s->played, played + take, __ATOMIC_RELEASE );
+        if (peak > 0.0f)
+        {
+            uint32_t q = peak >= 4.0f ? 4u * 32768u : (uint32_t)(peak * 32768.0f + 0.5f);
+            uint32_t old = __atomic_load_n( &s->peak, __ATOMIC_RELAXED );
+
+            while (q > old && !__atomic_compare_exchange_n( &s->peak, &old, q, 1, __ATOMIC_RELAXED,
+                                                            __ATOMIC_RELAXED ))
+                ;
+        }
         if (reads > avail)
         {
             /* an underrun pass: the position pauses, the fraction restarts */
@@ -303,6 +316,11 @@ void ia_mix( struct ia_mixer *m, float *out, uint32_t frames, uint32_t bytes )
     }
     if (clamped) __atomic_add_fetch( &m->clamped, clamped, __ATOMIC_RELAXED );
     __atomic_add_fetch( &m->passes, 1, __ATOMIC_RELEASE );
+}
+
+float ia_take_peak( struct ia_shared *s )
+{
+    return __atomic_exchange_n( &s->peak, 0, __ATOMIC_RELAXED ) / 32768.0f;
 }
 
 /* ---------------------------------------------------------------- pacing (C10) */

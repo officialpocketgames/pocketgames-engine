@@ -36,8 +36,15 @@ void NotePresent(unsigned id);
 void NoteDeviceThread();
 /* Level 2: a context call's time, in counter ticks. */
 void AddTicks(unsigned id, uint64_t ticks);
-/* The work counters (only while g_level != 0). */
+/* The work counters (only while g_level != 0) of the device whose call runs on this thread
+   (spec 05 item 95; slot 0 when none does). */
 D11Work &Work();
+/* Spec 05 item 95: a context or device call of device `device` is counted. */
+void NoteDeviceCall(unsigned device);
+
+/* Spec 05 item 95: the number of the device whose context or device call runs on this thread,
+   while the switch is on (0: none). */
+inline thread_local unsigned t_current_device = 0;
 
 /* The cheapest monotonic counter this build has: CNTVCT_EL0 on arm64 and arm64ec builds (the
    generic timer, 24 MHz on these phones, about 42 ns a tick); steady_clock's nanoseconds
@@ -70,16 +77,21 @@ TickHz() {
    call that sets what was set is counted against it. */
 inline thread_local unsigned t_current_call = kD11CallCount;
 
-/* A device-context call: counted on entry, timed (level 2) until its scope ends. */
+/* A device-context call: counted on entry, timed (level 2) until its scope ends. Spec 05 item 95:
+   `device` points at the context's device's number, read only while the switch is on; the
+   device's work is counted until the scope ends. */
 class ContextCall {
 public:
-  explicit ContextCall(unsigned id) {
+  ContextCall(unsigned id, const unsigned *device) {
     if (unlikely(g_level)) {
       NoteCall(id);
       active_ = true;
       id_ = id;
       previous_ = t_current_call;
       t_current_call = id;
+      previous_device_ = t_current_device;
+      t_current_device = *device;
+      NoteDeviceCall(*device);
       if (g_level >= 2)
         start_ = ReadTicks();
     }
@@ -89,6 +101,7 @@ public:
       if (start_)
         AddTicks(id_, ReadTicks() - start_);
       t_current_call = previous_;
+      t_current_device = previous_device_;
     }
   }
   ContextCall(const ContextCall &) = delete;
@@ -98,6 +111,7 @@ private:
   bool active_ = false;
   unsigned id_ = 0;
   unsigned previous_ = kD11CallCount;
+  unsigned previous_device_ = 0;
   uint64_t start_ = 0;
 };
 
@@ -106,17 +120,22 @@ private:
    Not timed. */
 class DeviceCall {
 public:
-  explicit DeviceCall(unsigned id) {
+  DeviceCall(unsigned id, const unsigned *device) {
     if (unlikely(g_level)) {
       NoteCall(id);
       active_ = true;
       previous_ = t_current_call;
       t_current_call = id;
+      previous_device_ = t_current_device; // spec 05 item 95
+      t_current_device = *device;
+      NoteDeviceCall(*device);
     }
   }
   ~DeviceCall() {
-    if (unlikely(active_))
+    if (unlikely(active_)) {
       t_current_call = previous_;
+      t_current_device = previous_device_;
+    }
   }
   DeviceCall(const DeviceCall &) = delete;
   DeviceCall &operator=(const DeviceCall &) = delete;
@@ -124,6 +143,7 @@ public:
 private:
   bool active_ = false;
   unsigned previous_ = kD11CallCount;
+  unsigned previous_device_ = 0;
 };
 
 /* A child's QueryInterface, AddRef or Release (`method`, one of D11O_Child_*): counted, and
@@ -158,14 +178,16 @@ NoteRepeated() {
 
 } // namespace dxmt::d11cs
 
-/* In a device-context method: kD11csBase is the context's range (immediate or deferred). */
+/* In a device-context method: kD11csBase is the context's range (immediate or deferred);
+   d11csDevice() its device's number (spec 05 item 95). */
 #define D11_CTX_CALL(method)                                                                                           \
-  ::dxmt::d11cs::ContextCall d11cs_call_(this->kD11csBase + ::dxmt::d11cs::D11X_##method)
+  ::dxmt::d11cs::ContextCall d11cs_call_(this->kD11csBase + ::dxmt::d11cs::D11X_##method, this->d11csDevice())
 
 /* In a device method: a scope (round 18, item 83), so a statement of its own at the method's
-   start */
+   start; the device's number (spec 05 item 95) */
 #define D11_DEVICE_CALL(method)                                                                                        \
-  ::dxmt::d11cs::DeviceCall d11cs_call_(::dxmt::d11cs::kD11IdDevice + ::dxmt::d11cs::D11D_##method)
+  ::dxmt::d11cs::DeviceCall d11cs_call_(::dxmt::d11cs::kD11IdDevice + ::dxmt::d11cs::D11D_##method,                \
+                                        &this->d11log_number)
 
 #define D11_CHILD_CALL(method)                                                                                         \
   do {                                                                                                                 \

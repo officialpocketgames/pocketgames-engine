@@ -949,8 +949,9 @@ struct pacing_stats
     uint64_t worst_late_ns;
 };
 
-static void pacing_reset( struct pacing_stats *st, const struct stream *s, uint64_t now )
+static void pacing_reset( struct pacing_stats *st, struct stream *s, uint64_t now )
 {
+    ia_take_peak( &s->sh );   /* round 6 item 9: a new peak window */
     st->window_start_ns = now;
     st->written_at_start = __atomic_load_n( &s->sh.written, __ATOMIC_RELAXED );
     st->missing_at_start = __atomic_load_n( &s->sh.missing_frames, __ATOMIC_RELAXED );
@@ -961,19 +962,21 @@ static void pacing_reset( struct pacing_stats *st, const struct stream *s, uint6
     st->worst_late_ns = 0;
 }
 
-static void pacing_log( struct pacing_stats *st, const struct stream *s, uint32_t lead, uint64_t now )
+static void pacing_log( struct pacing_stats *st, struct stream *s, uint32_t lead, uint64_t now )
 {
+    float peak = ia_take_peak( &s->sh );   /* round 6 item 9: silent data vs a silent device */
     uint32_t rate = __atomic_load_n( &s->sh.rate, __ATOMIC_RELAXED );
     uint64_t written = __atomic_load_n( &s->sh.written, __ATOMIC_RELAXED ) - st->written_at_start;
     uint64_t missing = __atomic_load_n( &s->sh.missing_frames, __ATOMIC_RELAXED ) - st->missing_at_start;
     uint64_t clamped = __atomic_load_n( &mixer.clamped, __ATOMIC_RELAXED ) - st->clamped_at_start;
 
     iom_log( LOG_PREFIX, "pacing stream %u (%s): %llu ms written in %llu ms, %u wakes, device short %llu ms, "
-             "padding %u-%u (lead %u), worst late wake %llu us, %llu clamped samples", s->slot, s->exe,
+             "padding %u-%u (lead %u), worst late wake %llu us, %llu clamped samples, peak %.3f%s", s->slot, s->exe,
              (unsigned long long)(rate ? written * 1000 / rate : 0),
              (unsigned long long)((now - st->window_start_ns) / MS_NS), st->wakes,
              (unsigned long long)(rate ? missing * 1000 / rate : 0), st->pad_min == UINT32_MAX ? 0 : st->pad_min,
-             st->pad_max, lead, (unsigned long long)(st->worst_late_ns / 1000), (unsigned long long)clamped );
+             st->pad_max, lead, (unsigned long long)(st->worst_late_ns / 1000), (unsigned long long)clamped,
+             peak, peak == 0.0f ? " (silent data)" : "" );
 }
 
 static NTSTATUS drv_timer_loop( void *args )

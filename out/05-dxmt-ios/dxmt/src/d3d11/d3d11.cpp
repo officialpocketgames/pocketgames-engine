@@ -1,4 +1,6 @@
 // Changed for MYIOSDECK (spec 05 B4, B5, clarification 12). Upstream: DXMT a3a6e8f, MIT (see LICENSE).
+// Changed for MYIOSDECK (spec 05 item 95: the device's number, thread, flags and LUID in its line).
+#include "d3d11_device_log.hpp" // MYIOSDECK spec 05 item 95
 #include "dxmt_names.hpp"
 #include "com/com_object.hpp"
 #include "com/com_pointer.hpp"
@@ -7,9 +9,9 @@
 #include "util_string.hpp"
 #include "dxmt_capture.hpp"
 #include "dxmt_shader_cache.hpp" // MYIOSDECK spec 05 clarification 12
+#include <atomic>
 #include <exception>
 #ifdef DXMT_IOS
-#include <atomic>
 #include <cstdio>
 #endif
 
@@ -117,11 +119,24 @@ D3D11CoreCreateDevice(IDXGIFactory *pFactory, IDXGIAdapter *pAdapter,
 #endif
 
   try {
-    Logger::info(str::format("Using feature level ", devFeatureLevel));
+    // MYIOSDECK spec 05 item 95: the device's number in the process, the creating thread, the
+    // create flags and the adapter's LUID
+    static std::atomic<unsigned> device_counter{0};
+    const unsigned number = d11log::NextDeviceNumber(device_counter);
+    DXGI_ADAPTER_DESC adapter_desc = {};
+    if (FAILED(pAdapter->GetDesc(&adapter_desc)))
+      adapter_desc = DXGI_ADAPTER_DESC{};
+    Logger::info(
+        str::format("Using feature level ", devFeatureLevel) +
+        d11log::DeviceDetail(
+            number, uint32_t(GetCurrentThreadId()), uint32_t(Flags), uint32_t(adapter_desc.AdapterLuid.HighPart),
+            uint32_t(adapter_desc.AdapterLuid.LowPart)
+        )
+    );
 
     auto device = CreateD3D11Device(
         CreateDXMTDevice({.device = dxgi_adapter->GetMTLDevice()}),
-        dxgi_adapter.ptr(), devFeatureLevel, Flags);
+        dxgi_adapter.ptr(), devFeatureLevel, Flags, number);
 
     return device->QueryInterface(IID_PPV_ARGS(ppDevice));
   } catch (const MTLD3DError &e) {

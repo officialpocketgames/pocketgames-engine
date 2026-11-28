@@ -1,7 +1,8 @@
 // Changed for MYIOSDECK (spec 35 C3.1 and item 15, out/35-opengl-ios/CHANGES.md):
 // glFramebufferTexture2D's scrap texture is the state's; a colour attachment that fails is logged;
 // an attachment is always made, even under a name gl4es remembers; a cube map face's attachment
-// doesn't bind the cube map to GL_TEXTURE_2D. gl4es is MIT (its LICENSE).
+// doesn't bind the cube map to GL_TEXTURE_2D; deleting a bound framebuffer reverts that binding to
+// framebuffer 0 (item 16). gl4es is MIT (its LICENSE).
 #include "framebuffers.h"
 
 #include "../glx/hardext.h"
@@ -165,6 +166,9 @@ void APIENTRY_GL4ES gl4es_glGenFramebuffers(GLsizei n, GLuint *ids) {
 
 void APIENTRY_GL4ES gl4es_glDeleteFramebuffers(GLsizei n, GLuint *framebuffers) {
     DBG(printf("glDeleteFramebuffers(%i, %p), framebuffers[0]=%u\n", n, framebuffers, framebuffers[0]);)
+#ifdef GL4ES_IOS
+    int rebind = 0;   // the framebuffer bound in GLES is among those deleted
+#endif
     // delete tracking
     if (glstate->fbo.framebufferlist)
         for (int i=0; i<n; i++) {
@@ -202,6 +206,19 @@ void APIENTRY_GL4ES gl4es_glDeleteFramebuffers(GLsizei n, GLuint *framebuffers) 
                                 tex->renderstencil = 0;
                             }
                         }
+#ifdef GL4ES_IOS
+                        // spec 35 item 16: deleting a bound framebuffer reverts that binding to
+                        // framebuffer 0 (GL 3.0 4.4.1, ARB_framebuffer_object), not to no
+                        // framebuffer at all: the getters and binds read these pointers
+                        if (glstate->fbo.current_fb == fb) {
+                            glstate->fbo.current_fb = glstate->fbo.fbo_0;
+                            rebind = 1;
+                        }
+                        if (glstate->fbo.fbo_read == fb)
+                            glstate->fbo.fbo_read = glstate->fbo.fbo_0;
+                        if (glstate->fbo.fbo_draw == fb)
+                            glstate->fbo.fbo_draw = glstate->fbo.fbo_0;
+#else
                         if (glstate->fbo.current_fb == fb) {
                             glstate->fbo.current_fb = 0;
                         }
@@ -211,6 +228,7 @@ void APIENTRY_GL4ES gl4es_glDeleteFramebuffers(GLsizei n, GLuint *framebuffers) 
                         if (glstate->fbo.fbo_draw == fb) {
                             glstate->fbo.fbo_draw = 0;
                         }
+#endif
                         free(fb);
                         kh_del(framebufferlist_t, glstate->fbo.framebufferlist, k);                        
                     }
@@ -236,6 +254,14 @@ void APIENTRY_GL4ES gl4es_glDeleteFramebuffers(GLsizei n, GLuint *framebuffers) 
         errorGL();
         gles_glDeleteFramebuffers(n, framebuffers);
     }
+#ifdef GL4ES_IOS
+    // GLES reverts its own binding when it deletes the bound FBO; a recycled one stays bound
+    // there, and gl4es's framebuffer 0 is its main FBO when it has one
+    if (rebind && (globals4es.recyclefbo || glstate->fbo.mainfbo_fbo)) {
+        LOAD_GLES2_OR_OES(glBindFramebuffer);
+        gles_glBindFramebuffer(GL_FRAMEBUFFER, glstate->fbo.mainfbo_fbo);
+    }
+#endif
 }
 
 GLboolean APIENTRY_GL4ES gl4es_glIsFramebuffer(GLuint framebuffer) {

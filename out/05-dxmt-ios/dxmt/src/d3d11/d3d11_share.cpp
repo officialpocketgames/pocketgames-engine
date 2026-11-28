@@ -3,6 +3,7 @@
 //
 // Spec 05 item 91: the sharing lines of the process (d3d11_share.hpp's ShareLog) through the
 // logger, on the monotonic clock, and a WMTTextureInfo's description for the opener's check.
+// Spec 05 item 95: the first 20 D3DKMT results in full (NoteKmtResult).
 
 #include "d3d11_share.hpp"
 
@@ -41,9 +42,22 @@ Write(const std::vector<ShareLog::Out> &lines) {
 
 } // namespace
 
-void
+bool
 Note(const std::string &kind, bool warn, const std::string &line) {
-  Write(ProcessLog().note(kind, warn, line, NowMs()));
+  const auto out = ProcessLog().note(kind, warn, line, NowMs());
+  const bool wrote = !out.empty() && out.front().line == line; // spec 05 item 95: the line itself
+  Write(out);
+  return wrote;
+}
+
+/* Spec 05 item 95: a D3DKMT call's line. The first 20 results per process are each written in
+   full once, by item 91's log (its kind's first) or here; the others as item 91 does. */
+void
+NoteKmtResult(const char *call, uint32_t status, const std::string &detail) {
+  const std::string line = KmtLine(call, status, detail);
+  const bool first = d11log::ProcessFirstLines().take(d11log::Kind::Kmt);
+  if (!Note(std::string(call) + (status ? " failed" : ""), status != 0, line) && first)
+    d11log::Write(status != 0, line);
 }
 
 void

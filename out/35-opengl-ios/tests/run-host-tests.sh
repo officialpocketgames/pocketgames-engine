@@ -17,6 +17,8 @@
 #      Wine-dependent files (opengl32's unix_wgl.c, the generated unix_thunks.c and
 #      opengl_ios*.c; win32u's opengl_ios.c through out/12-win32u-ios/tests/syntax-check-patched.sh)
 #   7. with gl4es's source (GL4ES_SRC): the C3 changes compile, nothing prints   check-gl4es.sh
+#      pgl_core.c over gl4es and a fake ANGLE (items 16, 17)            test_pgl_core.c
+#      gl4es's sampler1D / texture1D rewrite (item 17)                 test_gl4es_ios_shader.c
 #   8. with WINE_BUILD and clang: J4's Windows test programs compile         win/check-syntax.sh
 # Environment: CC (default cc), WINE_SRC (default <repo>/refs/wine-11.4), WINE_BUILD (optional),
 # GL4ES_SRC (default <repo>/refs/gl4es-bc4314d8) and GL_REGISTRY (default
@@ -127,6 +129,22 @@ if [ -f "$GL4ES/src/gl/glstate.c" ]; then
   CC="$CC" sh "$HERE/check-gl4es.sh" "$GL4ES" "$OUT/gl4es"
 else
   echo "SKIPPED check-gl4es (no gl4es source: GL4ES_SRC)"
+fi
+
+# 7b: item 16: pgl_core.c and gl4es together (the objects check-gl4es.sh compiled) over a fake
+# ANGLE and a fake Metal side; gl4es's copies of the Khronos headers, the shim for ANGLE's own
+if ls "$OUT/gl4es/objs/"*.o > /dev/null 2>&1; then
+  # item 17: the 1D rewrite and the sampler1D scan, with gl4es's string_utils.c (its object)
+  $CC -std=c11 $WFLAGS -O1 -g -I"$OUT/gl4es/src/gl" "$HERE/test_gl4es_ios_shader.c" \
+      "$PART/gl4es/src/gl/gl4es_ios_shader.c" "$OUT/gl4es/objs/gl_string_utils.c.o" -o "$OUT/test_gl4es_ios_shader"
+  run test_gl4es_ios_shader "$OUT/test_gl4es_ios_shader"
+  $CC -std=gnu11 $WFLAGS -O1 -g -pthread -DEGL_NO_X11 -DglGetString=test_angle_glGetString \
+      -I"$HERE/angle-shim" -I"$OUT/gl4es/include" -I"$PART/pgl" \
+      "$HERE/test_pgl_core.c" "$PART/pgl/pgl_core.c" "$PART/pgl/pgl_pure.c" "$OUT/gl4es/objs/"*.o \
+      -lm -o "$OUT/test_pgl_core"
+  run test_pgl_core "$OUT/test_pgl_core"
+else
+  echo "SKIPPED test_pgl_core (no gl4es objects: check-gl4es.sh makes them where readelf is)"
 fi
 
 # 8: J4's Windows test programs compile (clang, mingw targets, Wine's headers; WINE_BUILD)

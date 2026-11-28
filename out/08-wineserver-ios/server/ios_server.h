@@ -87,6 +87,20 @@ extern void ios_new_client_connection( int client );
 /* Part C1: handle every queued injected connection (server thread, main loop step 2) */
 extern void ios_accept_injected_clients(void);
 
+/* ---- ios_watchdog.c (clarification 13) ---- */
+/* start the watchdog (once) and note the calling thread as the server thread (every run) */
+extern void ios_watchdog_start(void);
+/* the main loop turned */
+extern void ios_wd_loop_turn(void);
+/* a request handler starts / has replied */
+extern void ios_wd_request_begin( int req, unsigned int tid, unsigned int pid );
+extern void ios_wd_request_end(void);
+/* a force quit was asked for / taken by the loop (serial: g_wineserver_force_quits) */
+extern void ios_wd_force_quit_asked( unsigned int serial );
+extern void ios_wd_force_quit_taken( unsigned int serial );
+/* trace.c: a request's name ("?" if out of range) */
+extern const char *ios_request_name( int req );
+
 /* Read an integer environment setting; def if unset or not a number. */
 extern int ios_env_int( const char *name, int def );
 

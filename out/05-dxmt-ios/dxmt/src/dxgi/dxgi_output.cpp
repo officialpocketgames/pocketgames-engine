@@ -1,10 +1,14 @@
+// Changed for MYIOSDECK (spec 05 item 96: GetDisplayModeList(1), FindClosestMatchingMode(1) and
+// SetGammaControl logged). Upstream: DXMT a3a6e8f, MIT (see LICENSE).
 #include <algorithm>
 #include <numeric>
 
 #include "com/com_guid.hpp"
 #include "com/com_pointer.hpp"
+#include "dxgi_display_log.hpp" // MYIOSDECK spec 05 item 96
 #include "dxgi_interfaces.h"
 #include "dxgi_output.hpp"
+#include "dxmt_names.hpp" // MYIOSDECK spec 05 item 96: DXGI_FORMAT's names
 #include "dxgi_options.hpp"
 #include "dxmt_format.hpp"
 #include "dxmt_presenter.hpp"
@@ -37,6 +41,44 @@ uint32_t GetMonitorFormatBpp(DXGI_FORMAT Format) {
     Logger::warn(str::format("GetMonitorFormatBpp: Unknown format: ", Format));
     return 32;
   }
+}
+
+/* MYIOSDECK spec 05 item 96: a mode's text, for DXGI_MODE_DESC and DXGI_MODE_DESC1 alike */
+template <typename Mode>
+static std::string
+DisplayModeText(const Mode &m) {
+  return dxgilog::ModeText(
+      m.Width, m.Height, m.RefreshRate.Numerator, m.RefreshRate.Denominator, str::format(m.Format),
+      uint32_t(m.ScanlineOrdering), uint32_t(m.Scaling)
+  );
+}
+
+/* MYIOSDECK spec 05 item 96: a mode-list call; `room` is the list's size when one was given */
+static void
+NoteModeList(dxgilog::DisplayCall call, DXGI_FORMAT format, UINT flags, bool list, uint32_t room, const UINT *count,
+             HRESULT hr) {
+  dxgilog::NoteDisplayCall(call, hr, [&] {
+    std::string outcome;
+    if (count && SUCCEEDED(hr))
+      outcome = dxgilog::ModeCountText(*count);
+    else if (hr == DXGI_ERROR_MORE_DATA)
+      outcome = "more than " + dxgilog::ModeCountText(room);
+    return dxgilog::DisplayLine(
+        call, dxgilog::ModeListArgs(str::format(format), flags, list, room), hr, outcome, dxgilog::t_display_internal
+    );
+  });
+}
+
+/* MYIOSDECK spec 05 item 96: a closest-mode call, asked and found */
+template <typename Mode>
+static void
+NoteClosestMode(dxgilog::DisplayCall call, const Mode *asked, const Mode *found, HRESULT hr) {
+  dxgilog::NoteDisplayCall(call, hr, [&] {
+    return dxgilog::DisplayLine(
+        call, asked ? "asked " + DisplayModeText(*asked) : std::string("no mode asked"), hr,
+        found && SUCCEEDED(hr) ? "found " + DisplayModeText(*found) : std::string(), dxgilog::t_display_internal
+    );
+  });
 }
 
 DXGI_MODE_DESC1 ConvertDisplayMode(const wsi::WsiMode &WsiMode) {
@@ -215,6 +257,9 @@ public:
   STDMETHODCALLTYPE
   GetDisplayModeList(DXGI_FORMAT EnumFormat, UINT Flags, UINT *pNumModes,
                      DXGI_MODE_DESC *pDesc) final {
+    dxgilog::DisplayCallScope display_scope; // MYIOSDECK spec 05 item 96: the call and its count
+    const uint32_t room = pNumModes && pDesc ? *pNumModes : 0;
+    const HRESULT result = [&]() -> HRESULT {
     if (pNumModes == nullptr)
       return DXGI_ERROR_INVALID_CALL;
 
@@ -238,6 +283,10 @@ public:
     }
 
     return hr;
+    }();
+    if (display_scope.outer())
+      NoteModeList(dxgilog::DisplayCall::GetDisplayModeList, EnumFormat, Flags, pDesc != nullptr, room, pNumModes, result);
+    return result;
   }
 
   HRESULT
@@ -245,6 +294,8 @@ public:
   FindClosestMatchingMode(const DXGI_MODE_DESC *pModeToMatch,
                           DXGI_MODE_DESC *pClosestMatch,
                           IUnknown *pConcernedDevice) final {
+    dxgilog::DisplayCallScope display_scope; // MYIOSDECK spec 05 item 96: asked and found
+    const HRESULT result = [&]() -> HRESULT {
     if (!pModeToMatch || !pClosestMatch)
       return DXGI_ERROR_INVALID_CALL;
 
@@ -272,6 +323,10 @@ public:
     pClosestMatch->ScanlineOrdering = closestMatch.ScanlineOrdering;
     pClosestMatch->Scaling = closestMatch.Scaling;
     return hr;
+    }();
+    if (display_scope.outer())
+      NoteClosestMode(dxgilog::DisplayCall::FindClosestMatchingMode, pModeToMatch, pClosestMatch, result);
+    return result;
   }
 
   HRESULT
@@ -308,6 +363,8 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   SetGammaControl(const DXGI_GAMMA_CONTROL *gamma_control) final {
+    dxgilog::DisplayCallScope display_scope; // MYIOSDECK spec 05 item 96: the curve set
+    const HRESULT result = [&]() -> HRESULT {
     if (gamma_control == nullptr)
       return DXGI_ERROR_INVALID_CALL;
 
@@ -318,6 +375,23 @@ public:
     }
     gamma_ramp_.version++;
     return S_OK;
+    }();
+    if (display_scope.outer())
+      dxgilog::NoteDisplayCall(dxgilog::DisplayCall::SetGammaControl, result, [&] {
+        auto point = [](const DXGI_RGB &c) { return dxgilog::GammaPoint{c.Red, c.Green, c.Blue}; };
+        return dxgilog::DisplayLine(
+            dxgilog::DisplayCall::SetGammaControl,
+            gamma_control ? dxgilog::GammaArgs(
+                                point(gamma_control->Scale), point(gamma_control->Offset),
+                                point(gamma_control->GammaCurve[0]),
+                                point(gamma_control->GammaCurve[DXMT_GAMMA_CP_COUNT / 2]),
+                                point(gamma_control->GammaCurve[DXMT_GAMMA_CP_COUNT - 1])
+                            )
+                          : std::string("no gamma"),
+            result, std::string(), dxgilog::t_display_internal
+        );
+      });
+    return result;
   }
 
   HRESULT
@@ -362,6 +436,9 @@ public:
   STDMETHODCALLTYPE
   GetDisplayModeList1(DXGI_FORMAT EnumFormat, UINT Flags, UINT *pNumModes,
                       DXGI_MODE_DESC1 *pDesc) final {
+    dxgilog::DisplayCallScope display_scope; // MYIOSDECK spec 05 item 96: the call and its count
+    const uint32_t room = pNumModes && pDesc ? *pNumModes : 0;
+    const HRESULT result = [&]() -> HRESULT {
     if (pNumModes == nullptr)
       return DXGI_ERROR_INVALID_CALL;
 
@@ -436,6 +513,10 @@ public:
 
     *pNumModes = dstModeId;
     return S_OK;
+    }();
+    if (display_scope.outer())
+      NoteModeList(dxgilog::DisplayCall::GetDisplayModeList1, EnumFormat, Flags, pDesc != nullptr, room, pNumModes, result);
+    return result;
   }
 
   HRESULT
@@ -443,6 +524,8 @@ public:
   FindClosestMatchingMode1(const DXGI_MODE_DESC1 *pModeToMatch,
                            DXGI_MODE_DESC1 *pClosestMatch,
                            IUnknown *pConcernedDevice) final {
+    dxgilog::DisplayCallScope display_scope; // MYIOSDECK spec 05 item 96: asked and found
+    const HRESULT result = [&]() -> HRESULT {
     if (!pModeToMatch || !pClosestMatch)
       return DXGI_ERROR_INVALID_CALL;
 
@@ -525,6 +608,10 @@ public:
                                      pClosestMatch->RefreshRate.Denominator)
                                   : 0));
     return S_OK;
+    }();
+    if (display_scope.outer())
+      NoteClosestMode(dxgilog::DisplayCall::FindClosestMatchingMode1, pModeToMatch, pClosestMatch, result);
+    return result;
   }
 
   HRESULT

@@ -2,6 +2,8 @@
 // Changed for MYIOSDECK (spec 06 round 3: an occluded Present paces a 32-bit process too).
 // Changed for MYIOSDECK (spec 05 item 91: Present writes the sharing lines' 10 s counts on iOS).
 // Changed for MYIOSDECK (spec 06 round 4: the presents counted for the guest-memory line).
+// Changed for MYIOSDECK (spec 05 item 96: ResizeBuffers, ResizeBuffers1, SetFullscreenState and
+// ResizeTarget logged, the swap chain's own calls marked).
 // Also changed for MYIOSDECK (spec 05 round 19, item 88: rotation, background colour, source size
 // and restrict-to output answer instead of aborting; see d3d11_swapchain_state.hpp).
 // Also changed for MYIOSDECK (spec 06 round 2: the guest-memory line is checked at each Present).
@@ -11,6 +13,8 @@
 #include "util_guest_memory.hpp" // MYIOSDECK spec 06 round 2
 #ifdef DXMT_IOS
 #include "d3d11_share.hpp" // MYIOSDECK spec 05 item 91
+#include "dxgi_display_log.hpp" // MYIOSDECK spec 05 item 96
+#include "dxmt_names.hpp"       // MYIOSDECK spec 05 item 96: DXGI_FORMAT's names
 #endif
 #include "com/com_guid.hpp"
 #include "config/config.hpp"
@@ -225,7 +229,10 @@ public:
       backbuffer_desc_.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
 
     // FIXME: check HRESULT!
-    ResizeBuffers(0, desc_.Width, desc_.Height, DXGI_FORMAT_UNKNOWN, desc_.Flags);
+    {
+      dxgilog::InternalDisplayCall internal; // MYIOSDECK spec 05 item 96: DXMT's own call
+      ResizeBuffers(0, desc_.Width, desc_.Height, DXGI_FORMAT_UNKNOWN, desc_.Flags);
+    }
     if (!fullscreen_desc_.Windowed)
       EnterFullscreenMode(nullptr);
   };
@@ -289,6 +296,8 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   SetFullscreenState(BOOL Fullscreen, IDXGIOutput *pTarget) final {
+    dxgilog::DisplayCallScope display_scope; // MYIOSDECK spec 05 item 96: the call and its result
+    const HRESULT result = [&]() -> HRESULT {
     Com<IDXGIOutput1> target;
 
     if (pTarget) {
@@ -310,6 +319,15 @@ public:
       return LeaveFullscreenMode();
 
     return S_OK;
+    }();
+    if (display_scope.outer())
+      dxgilog::NoteDisplayCall(dxgilog::DisplayCall::SetFullscreenState, result, [&] {
+        return dxgilog::DisplayLine(
+            dxgilog::DisplayCall::SetFullscreenState, dxgilog::FullscreenArgs(Fullscreen, pTarget != nullptr), result,
+            std::string(fullscreen_desc_.Windowed ? "now windowed" : "now fullscreen"), dxgilog::t_display_internal
+        );
+      });
+    return result;
   };
 
   HRESULT EnterFullscreenMode(IDXGIOutput1* pTarget) {
@@ -465,8 +483,10 @@ public:
   GetFullscreenState(BOOL *pFullscreen, IDXGIOutput **ppTarget) final {
     HRESULT hr = S_OK;
 
-    if (!fullscreen_desc_.Windowed && !wsi::isForeground(hWnd))
+    if (!fullscreen_desc_.Windowed && !wsi::isForeground(hWnd)) {
+      dxgilog::InternalDisplayCall internal; // MYIOSDECK spec 05 item 96: DXMT's own call
       SetFullscreenState(FALSE, nullptr);
+    }
 
     if (pFullscreen != nullptr)
       *pFullscreen = !fullscreen_desc_.Windowed;
@@ -503,6 +523,23 @@ public:
   STDMETHODCALLTYPE
   ResizeBuffers(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format,
                 UINT flags) final {
+    dxgilog::DisplayCallScope display_scope; // MYIOSDECK spec 05 item 96: the call and its result
+    const HRESULT result = ResizeBuffersUnlogged(BufferCount, Width, Height, Format, flags);
+    if (display_scope.outer())
+      dxgilog::NoteDisplayCall(dxgilog::DisplayCall::ResizeBuffers, result, [&] {
+        return dxgilog::DisplayLine(
+            dxgilog::DisplayCall::ResizeBuffers,
+            dxgilog::ResizeBuffersArgs(BufferCount, Width, Height, str::format(Format), flags), result,
+            "buffers now " + std::to_string(desc_.Width) + "x" + std::to_string(desc_.Height) + " " +
+                str::format(desc_.Format),
+            dxgilog::t_display_internal
+        );
+      });
+    return result;
+  }
+
+  HRESULT
+  ResizeBuffersUnlogged(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format, UINT flags) {
     /* BufferCount ignored */
     source_size_.reset(); // MYIOSDECK spec 05 round 19 (item 88): the source size is the new buffers'
     if (Width == 0 || Height == 0) {
@@ -565,6 +602,25 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   ResizeTarget(const DXGI_MODE_DESC *pDesc) final {
+    dxgilog::DisplayCallScope display_scope; // MYIOSDECK spec 05 item 96: the call and its result
+    const HRESULT result = ResizeTargetUnlogged(pDesc);
+    if (display_scope.outer())
+      dxgilog::NoteDisplayCall(dxgilog::DisplayCall::ResizeTarget, result, [&] {
+        return dxgilog::DisplayLine(
+            dxgilog::DisplayCall::ResizeTarget,
+            pDesc ? dxgilog::ModeText(
+                        pDesc->Width, pDesc->Height, pDesc->RefreshRate.Numerator, pDesc->RefreshRate.Denominator,
+                        str::format(pDesc->Format), uint32_t(pDesc->ScanlineOrdering), uint32_t(pDesc->Scaling)
+                    )
+                  : std::string("no mode"),
+            result, std::string(fullscreen_desc_.Windowed ? "windowed" : "fullscreen"), dxgilog::t_display_internal
+        );
+      });
+    return result;
+  }
+
+  HRESULT
+  ResizeTargetUnlogged(const DXGI_MODE_DESC *pDesc) {
     if (!pDesc)
       return DXGI_ERROR_INVALID_CALL;
 
@@ -788,8 +844,10 @@ public:
     // MYIOSDECK spec 06 round 4: the presents in the guest-memory line
     guest_memory::ProcessLedger().countList(guest_memory::ListCount::Presents, 1);
 
-    if (should_exit_fs)
+    if (should_exit_fs) {
+      dxgilog::InternalDisplayCall internal; // MYIOSDECK spec 05 item 96: DXMT's own call
       SetFullscreenState(FALSE, nullptr);
+    }
 
     std::unique_lock<d3d11_device_mutex> lock(device_->mutex);
 
@@ -1077,7 +1135,19 @@ public:
                          const UINT *pCreationNodeMask,
                          IUnknown *const *ppPresentQueue) override {
     WARN("DXGISwapChain3::ResizeBuffers1: ignoring d3d12 related parameters");
-    return ResizeBuffers(BufferCount, Width, Height, Format, SwapChainFlags);
+    dxgilog::DisplayCallScope display_scope; // MYIOSDECK spec 05 item 96: logged as itself
+    const HRESULT result = ResizeBuffers(BufferCount, Width, Height, Format, SwapChainFlags);
+    if (display_scope.outer())
+      dxgilog::NoteDisplayCall(dxgilog::DisplayCall::ResizeBuffers1, result, [&] {
+        return dxgilog::DisplayLine(
+            dxgilog::DisplayCall::ResizeBuffers1,
+            dxgilog::ResizeBuffersArgs(BufferCount, Width, Height, str::format(Format), SwapChainFlags), result,
+            "buffers now " + std::to_string(desc_.Width) + "x" + std::to_string(desc_.Height) + " " +
+                str::format(desc_.Format),
+            dxgilog::t_display_internal
+        );
+      });
+    return result;
   }
 
   HRESULT STDMETHODCALLTYPE

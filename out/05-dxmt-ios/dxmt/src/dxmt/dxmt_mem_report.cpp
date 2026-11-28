@@ -8,6 +8,8 @@
 // sites the first time DXMT's own total passes 1, 2 and 3 GB.
 // Spec 05 item 94: with them, the textures by format and by size; and in PE builds a creating
 // call's site is the first return address outside DXMT's own module (a stack walk, WalkToCaller).
+// Spec 07 clarification 10: the thread runs while a command queue holds it (HoldReport /
+// DropReport), not for the rest of the process.
 #include "dxmt_mem_report.hpp"
 
 #include "dxmt_allocation.hpp"
@@ -15,6 +17,7 @@
 #include "dxmt_names.hpp"
 #include "log/log.hpp"
 #include "thread.hpp"
+#include "thread_end.hpp" // spec 07 clarification 10
 #include "util_env.hpp"
 #include "util_ios_switch.hpp"
 #include "util_string.hpp"
@@ -118,15 +121,6 @@ WalkToCaller(uint64_t return_address) {
 #endif
 
 void
-SleepTick() {
-#if defined(_WIN32) && !defined(DXMT_NATIVE)
-  ::Sleep(kTickMs);
-#else
-  std::this_thread::sleep_for(std::chrono::milliseconds(kTickMs));
-#endif
-}
-
-void
 Tick(ReportSchedule &schedule) {
   uint64_t now = NowMs();
   uint64_t warnings = 0, footprint = 0;
@@ -161,30 +155,58 @@ Tick(ReportSchedule &schedule) {
   }
 }
 
+#ifndef DXMT_IOS_WOW_NATIVE
+/* DXMT_MEM_LOG, read once */
+bool
+ReportOn() {
+  static const bool on = [] {
+    if (!env::readSwitch("DXMT_MEM_LOG", true)) {
+      Logger::info("[dxmt-mem] lines off (DXMT_MEM_LOG=0); the ledger still counts");
+      return false;
+    }
+#if defined(_WIN32) && !defined(DXMT_NATIVE)
+    SetSiteWalk(WalkToCaller); // spec 05 item 94
+#endif
+    return true;
+  }();
+  return on;
+}
+
+/* Spec 07 clarification 10: the report thread was detached and ran for the rest of the process,
+   so a program that released its device and unloaded d3d9.dll had it wake into the unmapped
+   image. It now runs while a command queue holds it: the last queue's destructor stops it and
+   waits for it to end. Never destroyed, so no static destructor meets a held thread. */
+HeldWorker<> &
+Reporter() {
+  static auto *worker = new HeldWorker<>("dxmt-mem-report", [](WorkerStop &stop) {
+    env::setThreadName("dxmt-mem-report");
+    static ReportSchedule schedule; /* one report thread at a time: the cadence carries over */
+    do
+      Tick(schedule);
+    while (!stop.wait(std::chrono::milliseconds(kTickMs)));
+  });
+  return *worker;
+}
+#endif
+
 } // namespace
 
 void
-StartReport() {
+HoldReport() {
 #ifndef DXMT_IOS_WOW_NATIVE
-  static std::atomic<bool> started = false;
-  if (started.exchange(true))
-    return;
-  if (!env::readSwitch("DXMT_MEM_LOG", true)) {
-    Logger::info("[dxmt-mem] lines off (DXMT_MEM_LOG=0); the ledger still counts");
-    return;
-  }
-#if defined(_WIN32) && !defined(DXMT_NATIVE)
-  SetSiteWalk(WalkToCaller); // spec 05 item 94
+  if (ReportOn())
+    Reporter().hold();
 #endif
-  dxmt::thread report([] {
-    env::setThreadName("dxmt-mem-report");
-    ReportSchedule schedule;
-    for (;;) {
-      Tick(schedule);
-      SleepTick();
-    }
-  });
-  report.detach();
+}
+
+void
+DropReport() {
+#ifndef DXMT_IOS_WOW_NATIVE
+  if (ReportOn() && Reporter().drop()) {
+    static std::atomic<unsigned> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+      Logger::info("[dxmt-mem] report thread stopped: no command queue left");
+  }
 #endif
 }
 

@@ -5,7 +5,8 @@
 // report lines, free of Windows, Metal and device types so the host test
 // (tests/test_d3d11_call_stats.cpp) builds it as it is. d3d11_call_stats.{hpp,cpp} own the one
 // table the front end counts into, the switch, the clock and the log. Modelled on spec 07
-// clarifications 3 and 4 (the Direct3D 9 call statistics).
+// clarifications 3 and 4 (the Direct3D 9 call statistics). Spec 05 item 95: the work and the
+// context and device calls are counted per device, one work line each.
 
 #pragma once
 
@@ -144,6 +145,61 @@ D11ChildIndex(unsigned other_method) {
   return other_method - unsigned(D11O_Child_QueryInterface);
 }
 
+/* Spec 05 item 95: the work is counted per device. Slot 0 is work counted with no device call
+   running on the thread, slots 1-7 devices 1-7, the last slot devices 8 and after. */
+constexpr unsigned kD11WorkSlots = 9;
+
+constexpr unsigned
+D11WorkSlot(unsigned device) {
+  return device < kD11WorkSlots ? device : kD11WorkSlots - 1;
+}
+
+/* Every counter of `w` added into `into` (the other report lines use the process's sum). */
+inline void
+AddWork(D11Work &into, const D11Work &w) {
+  into.draws += w.draws;
+  into.draws_indirect += w.draws_indirect;
+  into.dispatches += w.dispatches;
+  into.clears += w.clears;
+  into.copies += w.copies;
+  into.updates += w.updates;
+  into.command_lists += w.command_lists;
+  into.map_discard += w.map_discard;
+  into.map_no_overwrite += w.map_no_overwrite;
+  into.map_other += w.map_other;
+  for (unsigned c = 0; c < 2; c++) {
+    for (unsigned o = 0; o < unsigned(DiscardOutcome::Count); o++)
+      into.discards[c][o] += w.discards[c][o];
+    into.discard_new_bytes[c] += w.discard_new_bytes[c];
+  }
+  for (unsigned m = 0; m < kD11ContextMethods; m++)
+    into.repeated[m] += w.repeated[m];
+  into.tables_cb += w.tables_cb;
+  into.tables_srv += w.tables_srv;
+  into.tables_vb += w.tables_vb;
+  into.pipeline_lookups += w.pipeline_lookups;
+  for (unsigned r = 0; r < unsigned(PassStart::Count); r++)
+    into.pass_starts[r] += w.pass_starts[r];
+  into.query_not_ready += w.query_not_ready;
+  into.query_parked += w.query_parked;
+  into.query_flushes += w.query_flushes;
+  into.query_parked_ns += w.query_parked_ns;
+  for (unsigned c = 0; c < 3; c++)
+    into.child_inside[c] += w.child_inside[c];
+  for (unsigned r = 0; r < unsigned(DrawSkip::Count); r++)
+    into.draws_skipped[r] += w.draws_skipped[r];
+}
+
+/* Something of the work line was counted in `w`. */
+inline bool
+HasWorkLine(const D11Work &w) {
+  uint64_t any = uint64_t(w.draws) + w.dispatches + w.clears + w.copies + w.updates + w.command_lists +
+                 w.map_discard + w.map_no_overwrite + w.map_other;
+  for (uint32_t n : w.draws_skipped)
+    any += n;
+  return any != 0;
+}
+
 /* The encoding thread's counters (after the optimiser), read from the shared encoder
    statistics at each report. */
 struct D11Passes {
@@ -174,7 +230,22 @@ struct D11Period {
   const D11Passes *passes = nullptr;
   uint64_t present_thread_ticks = 0, other_thread_ticks = 0;
   unsigned level = 1;
+  /* spec 05 item 95: the work and the context and device calls per device slot (D11WorkSlot);
+     `work` is then their sum. Without them, one work line for `work`, as before. */
+  const D11Work *device_work = nullptr;
+  const uint32_t *device_calls = nullptr;
+  unsigned device_slots = 0;
 };
+
+/* Spec 05 item 95: a work slot's name in its line */
+inline std::string
+D11WorkSlotName(unsigned slot) {
+  if (slot == 0)
+    return "no device";
+  if (slot == kD11WorkSlots - 1)
+    return "device " + std::to_string(slot) + "+";
+  return "device " + std::to_string(slot);
+}
 
 /* The report lines (clarification 63's eight and round 18's two, item 83: queries and child
    calls before the time line; the time line at level 2 only). Per-second figures
@@ -259,22 +330,40 @@ FormatD11Report(const D11Period &p, size_t top = kD11ReportTop) {
   }
 
   auto pp = [&](uint64_t n) { return per_present(double(n)); };
-  std::string work = "d3d11 work per Present: " + pp(w.draws) + " draws (" + pp(w.draws_indirect) + " indirect), " +
-                     pp(w.dispatches) + " dispatches, maps " + pp(w.map_discard) + " discard / " +
-                     pp(w.map_no_overwrite) + " no-overwrite / " + pp(w.map_other) + " other, " + pp(w.updates) +
-                     " updates, " + pp(w.copies) + " copies, " + pp(w.clears) + " clears, " + pp(w.command_lists) +
-                     " command lists";
-  /* spec 05 item 92: the draws that never reached an encoder, when there were any */
-  uint64_t skipped = 0;
-  for (uint32_t n : w.draws_skipped)
-    skipped += n;
-  if (skipped) {
-    work += "; " + pp(skipped) + " draws skipped (";
-    for (unsigned r = 0; r < unsigned(DrawSkip::Count); r++)
-      work += std::string(r ? ", " : "") + pp(w.draws_skipped[r]) + " " + kDrawSkipNames[r];
-    work += ")";
+  auto work_text = [&](const D11Work &d) {
+    std::string text = pp(d.draws) + " draws (" + pp(d.draws_indirect) + " indirect), " + pp(d.dispatches) +
+                       " dispatches, maps " + pp(d.map_discard) + " discard / " + pp(d.map_no_overwrite) +
+                       " no-overwrite / " + pp(d.map_other) + " other, " + pp(d.updates) + " updates, " +
+                       pp(d.copies) + " copies, " + pp(d.clears) + " clears, " + pp(d.command_lists) +
+                       " command lists";
+    /* spec 05 item 92: the draws that never reached an encoder, when there were any */
+    uint64_t skipped = 0;
+    for (uint32_t n : d.draws_skipped)
+      skipped += n;
+    if (skipped) {
+      text += "; " + pp(skipped) + " draws skipped (";
+      for (unsigned r = 0; r < unsigned(DrawSkip::Count); r++)
+        text += std::string(r ? ", " : "") + pp(d.draws_skipped[r]) + " " + kDrawSkipNames[r];
+      text += ")";
+    }
+    return text;
+  };
+  if (!p.device_work) {
+    lines.push_back("d3d11 work per Present: " + work_text(w));
+  } else {
+    /* spec 05 item 95: one line per device that made context or device calls or counted work */
+    bool any = false;
+    for (unsigned slot = 0; slot < p.device_slots; slot++) {
+      const uint32_t calls = p.device_calls ? p.device_calls[slot] : 0;
+      if (!calls && !HasWorkLine(p.device_work[slot]))
+        continue;
+      any = true;
+      lines.push_back("d3d11 work per Present, " + D11WorkSlotName(slot) + " (" + per_second(calls) +
+                      " calls/s): " + work_text(p.device_work[slot]));
+    }
+    if (!any)
+      lines.push_back("d3d11 work per Present: none counted");
   }
-  lines.push_back(std::move(work));
 
   auto kb = [&](uint64_t bytes) { return per_present(double(bytes) / 1024.0); };
   const unsigned slice = unsigned(DiscardOutcome::NextSlice), pooled = unsigned(DiscardOutcome::Pooled),
@@ -365,9 +454,16 @@ public:
     presents_ += 1;
   }
 
+  /* spec 05 item 95: the work of device `device` (its slot) */
   D11Work &
-  work() {
-    return work_;
+  work(unsigned device = 1) {
+    return work_[D11WorkSlot(device)];
+  }
+
+  /* spec 05 item 95: a context or device call of device `device` */
+  void
+  countDevice(unsigned device) {
+    device_calls_[D11WorkSlot(device)] += 1;
   }
 
   void
@@ -391,7 +487,15 @@ public:
     D11Period period;
     std::vector<uint32_t> counts(counts_, counts_ + kD11CallCount);
     std::vector<uint64_t> ticks(ticks_, ticks_ + kD11CallCount);
-    D11Work work = work_;
+    /* spec 05 item 95: each device's work, and their sum for the other lines */
+    std::vector<D11Work> device_work(work_, work_ + kD11WorkSlots);
+    std::vector<uint32_t> device_calls(device_calls_, device_calls_ + kD11WorkSlots);
+    D11Work work;
+    for (const D11Work &w : device_work)
+      AddWork(work, w);
+    period.device_work = device_work.data();
+    period.device_calls = device_calls.data();
+    period.device_slots = kD11WorkSlots;
     period.counts = counts.data();
     period.ticks = ticks.data();
     period.tick_hz = tick_hz;
@@ -406,7 +510,9 @@ public:
     period.elapsed_ns = now_ns > start ? now_ns - start : 0;
     std::memset(counts_, 0, sizeof(counts_));
     std::memset(ticks_, 0, sizeof(ticks_));
-    work_ = D11Work{};
+    for (D11Work &w : work_)
+      w = D11Work{};
+    std::memset(device_calls_, 0, sizeof(device_calls_));
     other_thread_ = presents_ = 0;
     present_thread_ticks_ = other_thread_ticks_ = 0;
     start_ns_.store(now_ns ? now_ns : 1, std::memory_order_relaxed);
@@ -426,7 +532,8 @@ public:
 private:
   uint32_t counts_[kD11CallCount] = {};
   uint64_t ticks_[kD11CallCount] = {};
-  D11Work work_;
+  D11Work work_[kD11WorkSlots];             // spec 05 item 95: per device slot
+  uint32_t device_calls_[kD11WorkSlots] = {}; // spec 05 item 95
   uint32_t other_thread_ = 0;
   uint32_t presents_ = 0;
   uint64_t present_thread_ticks_ = 0, other_thread_ticks_ = 0;

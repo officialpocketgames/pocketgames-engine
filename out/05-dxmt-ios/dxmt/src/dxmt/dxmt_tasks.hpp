@@ -1,8 +1,10 @@
 #pragma once
 // Changed for MYIOSDECK (spec 05 clarification 10): contains LGPL-2.1-or-later blocks from
 // steamac's DXMT patch 0010, marked inline (see LICENSE-NOTES.md). Upstream: DXMT a3a6e8f, MIT.
+// Changed for MYIOSDECK (spec 07 clarification 10): shutdown ends its workers with EndThread.
 
 #include "thread.hpp"
+#include "thread_end.hpp" // MYIOSDECK spec 07 clarification 10
 #include "util_win32_compat.h"
 #include <atomic>
 #include <queue>
@@ -74,10 +76,10 @@ template <typename Task> void task_scheduler<Task>::shutdown() {
   }
   worker_cond_.notify_all();
 
-  for (auto &worker : workers_) {
-    if (worker.joinable())
-      worker.join();
-  }
+  /* Changed for MYIOSDECK spec 07 clarification 10: a worker shutting its own scheduler down
+     can't wait for itself; it is let go and the modules pinned (EndThread) */
+  for (auto &worker : workers_)
+    EndThread(worker, "compile worker");
 
   workers_.clear();
 }

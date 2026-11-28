@@ -11899,7 +11899,8 @@ MTLD3D9Device::CreateVertexShader(const DWORD *pFunction, IDirect3DVertexShader9
   *ppShader = ::dxmt::ref<IDirect3DVertexShader9>(new MTLD3D9VertexShader(this, std::move(module)));
   return D3D_OK;
   } D9_CHECKED_SHADER_END(IDirect3DDevice9, CreateVertexShader, false, ppShader && !*ppShader,
-                          d9fail::ShaderVersionToken(pFunction != nullptr, pFunction ? uint32_t(pFunction[0]) : 0)); // MYIOSDECK spec 07 clarifications 5 and 8
+                          d9fail::ShaderVersionToken(pFunction != nullptr, pFunction ? uint32_t(pFunction[0]) : 0),
+                          pFunction ? uint32_t(pFunction[0]) : 0); // MYIOSDECK spec 07 clarifications 5, 8 and 11
 }
 
 // SetVertexShader / GetVertexShader: same priv-pin shape as the
@@ -12353,7 +12354,8 @@ MTLD3D9Device::CreatePixelShader(const DWORD *pFunction, IDirect3DPixelShader9 *
   *ppShader = ::dxmt::ref<IDirect3DPixelShader9>(new MTLD3D9PixelShader(this, std::move(module)));
   return D3D_OK;
   } D9_CHECKED_SHADER_END(IDirect3DDevice9, CreatePixelShader, true, ppShader && !*ppShader,
-                          d9fail::ShaderVersionToken(pFunction != nullptr, pFunction ? uint32_t(pFunction[0]) : 0)); // MYIOSDECK spec 07 clarifications 5 and 8
+                          d9fail::ShaderVersionToken(pFunction != nullptr, pFunction ? uint32_t(pFunction[0]) : 0),
+                          pFunction ? uint32_t(pFunction[0]) : 0); // MYIOSDECK spec 07 clarifications 5, 8 and 11
 }
 
 HRESULT STDMETHODCALLTYPE

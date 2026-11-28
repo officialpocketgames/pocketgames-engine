@@ -1,5 +1,6 @@
-// Changed for MYIOSDECK (spec 35 C3.1, out/35-opengl-ios/CHANGES.md): the dummy "need" record is
-// the calling thread's, and the attribute names are built once. gl4es is MIT (its LICENSE).
+// Changed for MYIOSDECK (spec 35 C3.1 and item 17, out/35-opengl-ios/CHANGES.md): the dummy
+// "need" record is the calling thread's, and the attribute names are built once; sampler1D and
+// the texture1D functions are rewritten onto gl4es's 1D textures. gl4es is MIT (its LICENSE).
 #ifndef GL4ES_IOS_TLS
 #define GL4ES_IOS_TLS   // per thread in this tree's build (gl4es_ios_config.h)
 #endif
@@ -14,6 +15,10 @@
 #include "string_utils.h"
 #include "shader_hacks.h"
 #include "logs.h"
+#ifdef GL4ES_IOS
+#include "gl4es_ios_pixels.h"
+#include "gl4es_ios_shader.h"
+#endif
 
 typedef struct {
     const char* glname;
@@ -617,8 +622,20 @@ char* ConvertShader(const char* pEntry, int isVertex, shaderconv_need_t *need)
         Tmp = gl4es_inplace_insert(gl4es_getline(Tmp, headline), HackAltMod, Tmp, &tmpsize);
     }
   }
-  if(!isVertex && hardext.shaderlod && 
-    (gl4es_find_string(Tmp, "texture2DLod") || gl4es_find_string(Tmp, "texture2DProjLod") 
+#ifdef GL4ES_IOS
+  // spec 35 item 17: sampler1D and the texture1D functions onto gl4es's 1D textures (2D, one
+  // texel high); before the Lod forms below, which then take the Lod helpers' texture2DLod
+  {
+    unsigned int left = 0;
+    Tmp = gl4es_ios_rewrite_1d(Tmp, &tmpsize, headline, isVertex, &left);
+    for (unsigned int bit = 1; bit <= GL4ES_IOS_1D_GRAD; bit <<= 1)
+      if ((left & bit) && gl4es_ios_first_time(GL4ES_IOS_ONCE_1D | bit))
+        printf("[gl4es] a %s shader uses %s: left as it is (GLSL ES 1.00 has no form of it)\n",
+               isVertex?"vertex":"fragment", gl4es_ios_1d_left_name(bit));
+  }
+#endif
+  if(!isVertex && hardext.shaderlod &&
+    (gl4es_find_string(Tmp, "texture2DLod") || gl4es_find_string(Tmp, "texture2DProjLod")
   || gl4es_find_string(Tmp, "textureCubeLod") 
   || gl4es_find_string(Tmp, "texture2DGradARB") || gl4es_find_string(Tmp, "texture2DProjGradARB")|| gl4es_find_string(Tmp, "textureCubeGradARB") 
   )) {

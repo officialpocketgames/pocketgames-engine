@@ -4,7 +4,8 @@
 // Spec 05 clarifications 28, 31 and 33-36: a dump of the textures a frame writes, in test
 // builds. With PG_DXMT_FRAME_DUMP=1 (and the frame trace on, PG_DXMT_FRAME_TRACE=1), the traced
 // frames at presents 1800 and 9000 are dumped, each once per process, into the folder
-//   C:\users\Public\pg-dumps\frame-<n>
+//   C:\users\Public\pg-dumps\run-<date>-<time>-<pid>\frame-<n>
+// (spec 05 item 96: a folder per run, so a later run keeps an earlier one's frames)
 // One read-back buffer per written subresource (texture, mip, slice or face, plane): every
 // write in the frame (render pass store, dispatch UAV, copy, clear, resolve) copies into it
 // again, so its file is the subresource's state at the end of the frame:
@@ -23,10 +24,16 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <ctime>
 #include <map>
 #include <string>
 #include <tuple>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h> // spec 05 item 96: GetLocalTime, GetCurrentProcessId
+#else
+#include <unistd.h> // spec 05 item 96: getpid
+#endif
 
 namespace dxmt {
 
@@ -279,10 +286,49 @@ FrameDumpPresentName(WMTPixelFormat format, uint64_t width, uint64_t height) {
   return "present-" + TracePixelFormat(format) + "-" + std::to_string(width) + "x" + std::to_string(height) + ".raw";
 }
 
-/* "C:\users\Public\pg-dumps\frame-1800" */
+/* Spec 05 item 96: each run of a program keeps its frames in a folder of its own, so a later run
+   doesn't overwrite an earlier one's: "run-20261128-142310-1234" from the date, the time and the
+   process id (no program name) */
+inline std::string
+FrameDumpRunName(unsigned year, unsigned month, unsigned day, unsigned hour, unsigned minute, unsigned second,
+                 uint32_t pid) {
+  char text[64];
+  std::snprintf(text, sizeof(text), "run-%04u%02u%02u-%02u%02u%02u-%u", year, month, day, hour, minute, second,
+                unsigned(pid));
+  return text;
+}
+
+/* This run's folder name, made once per DLL at its first traced or dumped frame (local time) */
+inline const std::string &
+FrameDumpRun() {
+  static const std::string run = [] {
+#ifdef _WIN32
+    SYSTEMTIME t;
+    ::GetLocalTime(&t);
+    return FrameDumpRunName(t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, uint32_t(::GetCurrentProcessId()));
+#else
+    const std::time_t now = std::time(nullptr);
+    std::tm tm{};
+    localtime_r(&now, &tm);
+    return FrameDumpRunName(
+        unsigned(tm.tm_year + 1900), unsigned(tm.tm_mon + 1), unsigned(tm.tm_mday), unsigned(tm.tm_hour),
+        unsigned(tm.tm_min), unsigned(tm.tm_sec), uint32_t(::getpid())
+    );
+#endif
+  }();
+  return run;
+}
+
+/* "C:\users\Public\pg-dumps\run-20261128-142310-1234\frame-1800" */
+inline std::string
+FrameDumpDirectory(const std::string &run, uint64_t present) {
+  return std::string(kFrameDumpRoot) + "\\" + run + "\\frame-" + std::to_string(present);
+}
+
+/* this run's folder for the frame at `present` */
 inline std::string
 FrameDumpDirectory(uint64_t present) {
-  return std::string(kFrameDumpRoot) + "\\frame-" + std::to_string(present);
+  return FrameDumpDirectory(FrameDumpRun(), present);
 }
 
 /* "cs7041a1e5" for a dispatch's shader hash */

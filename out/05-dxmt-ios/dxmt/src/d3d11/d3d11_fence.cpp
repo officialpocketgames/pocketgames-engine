@@ -1,6 +1,7 @@
 // Changed for MYIOSDECK (spec 05 clarification 63: QueryInterface counted). Upstream: DXMT a3a6e8f, MIT (see LICENSE).
 // Changed for MYIOSDECK (spec 05 item 91: on iOS a shared fence's event goes through the app's share
 // table, a create never fails only because sharing isn't available, and the D3DKMT calls are logged).
+// Changed for MYIOSDECK (spec 05 item 95: the fence lines name the device; the first 20 D3DKMT results).
 #include "d3d11_fence.hpp"
 #include "d3d11_device_child.hpp"
 #include "d3d11_resource.hpp"
@@ -15,9 +16,7 @@ namespace dxmt {
 /* MYIOSDECK spec 05 item 91: each D3DKMT call of the fence's sharing, with its result */
 static void
 NoteFenceKmt(const char *call, NTSTATUS status, const std::string &detail) {
-  share::Note(
-      std::string(call) + (status ? " failed" : ""), status != 0, share::KmtLine(call, uint32_t(status), detail)
-  );
+  share::NoteKmtResult(call, uint32_t(status), detail); // spec 05 item 95: the first 20 in full
 }
 #endif
 
@@ -180,13 +179,17 @@ ShareFenceIOS(MTLD3D11Device *pDevice, WMT::SharedEvent event, D3DKMT_HANDLE &lo
       D3DKMTDestroySynchronizationObject(&destroy);
       local_kmt = 0;
     }
-    share::Note("shared fence not shareable", true, "[d3d11] shared fence -> not shareable (" + why + ")");
+    share::Note(
+        "shared fence not shareable", true, share::FenceLine(pDevice->d11log_number, "not shareable (" + why + ")")
+    );
     return;
   }
   share::Note(
       "shared fence", false,
-      "[d3d11] shared fence -> sync object " + share::Hex(local_kmt) + ", share key " + std::to_string(share_key) +
-          " (an NT handle comes from CreateSharedHandle)"
+      share::FenceLine(
+          pDevice->d11log_number, "sync object " + share::Hex(local_kmt) + ", share key " + std::to_string(share_key) +
+                                      " (an NT handle comes from CreateSharedHandle)"
+      )
   );
 }
 #endif
@@ -272,7 +275,7 @@ OpenSharedFence(MTLD3D11Device *pDevice, HANDLE hResource,
   const std::string handle = "NT handle " + str::format(hResource);
   NoteFenceKmt("D3DKMTQueryResourceInfoFromNtHandle", status, "fence, " + handle);
   auto missing = [&](const std::string &why) {
-    share::Note("open shared fence missing", true, share::OpenLine("fence", handle, "missing", why));
+    share::Note("open shared fence missing", true, share::OpenLine("fence", pDevice->d11log_number, handle, "missing", why));
   };
   if (status)
     missing("no runtime data behind the handle");
@@ -328,7 +331,7 @@ OpenSharedFence(MTLD3D11Device *pDevice, HANDLE hResource,
   }
   share::Note(
       "open shared fence found", false,
-      share::OpenLine("fence", handle, "found", "share key " + std::to_string(key))
+      share::OpenLine("fence", pDevice->d11log_number, handle, "found", "share key " + std::to_string(key))
   );
   Com<MTLD3D11FenceImpl> opened = ref(new MTLD3D11FenceImpl(
       pDevice, WMT::Reference<WMT::SharedEvent>(shared_event), open.hSyncObject, key

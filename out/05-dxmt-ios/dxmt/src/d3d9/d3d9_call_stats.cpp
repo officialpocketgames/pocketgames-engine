@@ -3,8 +3,10 @@
 //
 // Spec 07 clarifications 3 and 4: the call-statistics switch, the one counter table,
 // the period clock and the report lines (see d3d9_call_stats.hpp).
+// Spec 07 clarification 11: the capability checks' and the shaders-created lines.
 
 #include "d3d9_call_stats.hpp"
+#include "d3d9_caps_log.hpp" // spec 07 clarification 11
 
 #include "d3d9_ios_policy.hpp"
 #include "log/log.hpp"
@@ -111,13 +113,44 @@ ProcessShaderLog(bool pixel) {
   return pixel ? pixel_log : vertex;
 }
 
+/* Clarification 11: the capability checks' non-OK answers, and the shaders created */
+d9caps::CheckLog &
+ProcessCheckLog() {
+  static d9caps::CheckLog log;
+  return log;
+}
+
+d9caps::ShaderCounts &
+ProcessShaderCounts() {
+  static d9caps::ShaderCounts counts;
+  return counts;
+}
+
+void
+NoteCheckAnswer(const char *name, int32_t hr, const std::string &args) {
+  std::string line = ProcessCheckLog().take(name, hr, args, NowNs());
+  if (!line.empty())
+    Logger::info(line);
+  Tick();
+}
+
+void
+NoteShaderCreated(uint32_t token) {
+  ProcessShaderCounts().add(token, NowNs());
+  Tick();
+}
+
 /* Clarification 7: from a failing call and from every Present (clarification 8: the shader
-   creates' counts too). */
+   creates' counts too; clarification 11: the capability checks' count and the shaders-created
+   summary, also from a check answered and a shader created). */
 void
 Tick() {
   Limiter &limiter = ProcessLimiter();
   ShaderFailLog &vs = ProcessShaderLog(false), &ps = ProcessShaderLog(true);
-  if (!limiter.pending() && !vs.pending() && !ps.pending())
+  d9caps::CheckLog &checks = ProcessCheckLog();
+  d9caps::ShaderCounts &created = ProcessShaderCounts();
+  const uint64_t checks_due = checks.dueNs(), created_due = created.dueNs();
+  if (!limiter.pending() && !vs.pending() && !ps.pending() && !checks_due && !created_due)
     return;
   const uint64_t now = NowNs();
   for (const auto &line : limiter.repeatLines(now))
@@ -126,6 +159,16 @@ Tick() {
     std::string line = log->repeatLine(now);
     if (!line.empty())
       Write(line);
+  }
+  if (checks_due && now >= checks_due) {
+    std::string line = checks.countLine(now);
+    if (!line.empty())
+      Logger::info(line);
+  }
+  if (created_due && now >= created_due) {
+    std::string line = created.line(now);
+    if (!line.empty())
+      Logger::info(line);
   }
 }
 

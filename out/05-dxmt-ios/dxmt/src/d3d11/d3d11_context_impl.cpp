@@ -7,6 +7,7 @@
 // Also changed for MYIOSDECK (spec 06 round 2: the staging bound hook, dropped staging updates).
 // Also changed for MYIOSDECK (spec 06 round 4: a deferred list's blocks grow from 64 KB in 32-bit; its bytes).
 // Also changed for MYIOSDECK (spec 05 item 92: a draw with no vertex shader is skipped; skipped draws counted).
+// Also changed for MYIOSDECK (spec 05 item 95: the work per device; E_NOINTERFACE answers logged).
 // Upstream: DXMT a3a6e8f, MIT (see LICENSE).
 
 /**
@@ -27,6 +28,7 @@ since it is for internal use only
 #include "d3d11_private.h"
 #include "d3d11_context_state.hpp"
 #include "d3d11_device.hpp"
+#include "d3d11_iid_names.hpp" // MYIOSDECK spec 05 item 95
 #include "d3d11_pipeline.hpp"
 #include "d3d11_query.hpp"
 #include "dxmt_buffer.hpp"
@@ -644,6 +646,11 @@ public:
   /* MYIOSDECK spec 05 clarification 63: the call statistics' range of this kind of context */
   static constexpr unsigned kD11csBase =
       ContextInternalState::kD11csDeferred ? d11cs::kD11IdDeferred : d11cs::kD11IdImmediate;
+  /* MYIOSDECK spec 05 item 95: where this context's device keeps its number (D11_CTX_CALL) */
+  const unsigned *
+  d11csDevice() const {
+    return &device->d11log_number;
+  }
 
   HRESULT
   STDMETHODCALLTYPE
@@ -738,6 +745,12 @@ public:
       *ppvObject = ref(&annotation_);
       return S_OK;
     }
+
+    /* MYIOSDECK spec 05 item 95: every E_NOINTERFACE answer, once per interface and device */
+    d11log::NoteQueryMiss(
+        ContextInternalState::kD11csDeferred ? "a deferred context" : "the immediate context", device->d11log_number,
+        riid
+    );
 
     if (logQueryInterfaceError(__uuidof(ID3D11DeviceContext4), riid)) {
       WARN("D3D11DeviceContext: Unknown interface query ", str::format(riid));

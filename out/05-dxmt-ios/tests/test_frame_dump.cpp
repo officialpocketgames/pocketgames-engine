@@ -31,8 +31,23 @@ TestPresents() {
   CHECK(!FrameDumpActive(true, true, 10200));
   CHECK(!FrameDumpActive(true, true, 0));
   CHECK(!FrameTraceSwitchValue("")); // PG_DXMT_FRAME_DUMP unset reads ""
-  CHECK(FrameDumpDirectory(1800) == "C:\\users\\Public\\pg-dumps\\frame-1800");
-  CHECK(FrameDumpDirectory(9000) == "C:\\users\\Public\\pg-dumps\\frame-9000");
+  /* spec 05 item 96: a folder per run, from the date, the time and the process id */
+  CHECK(FrameDumpRunName(2026, 11, 28, 14, 23, 10, 1234) == "run-20261128-142310-1234");
+  CHECK(FrameDumpRunName(2027, 1, 2, 3, 4, 5, 7) == "run-20270102-030405-7");
+  CHECK(FrameDumpDirectory("run-20261128-142310-1234", 1800) ==
+        "C:\\users\\Public\\pg-dumps\\run-20261128-142310-1234\\frame-1800");
+  CHECK(FrameDumpDirectory("run-20261128-142310-1234", 9000) ==
+        "C:\\users\\Public\\pg-dumps\\run-20261128-142310-1234\\frame-9000");
+  /* this run's name: made once, the same for every frame of the run */
+  const std::string run = FrameDumpRun();
+  CHECK(run.rfind("run-", 0) == 0);
+  CHECK(run.size() >= std::string("run-20261128-142310-1").size());
+  CHECK(run.size() > 20 && run[12] == '-' && run[19] == '-');
+  CHECK(FrameDumpRun() == run);
+  CHECK(FrameDumpDirectory(1800) == "C:\\users\\Public\\pg-dumps\\" + run + "\\frame-1800");
+  CHECK(FrameDumpDirectory(9000) == FrameDumpDirectory(run, 9000));
+  /* the request file stays at the root: it asks the run that reads it */
+  CHECK(std::string(kFrameDumpRequestFile).find("run-") == std::string::npos);
 }
 
 void

@@ -265,22 +265,22 @@ static void test_lookups( void )
     {
         const char *path = (i % 10 < 6) ? "\\??\\C:\\game\\data\\a.pak" :
                            (i % 10 < 9) ? "\\??\\C:\\game\\data\\b.pak" : "\\??\\C:\\game\\c.ini";
-        wrote += ios_lookup_note( &stats, t + i * 4, path, i % 10 < 6 ? 0xc0000034 : 0, line, sizeof(line) );
+        wrote += ios_lookup_note( &stats, t + i * 4, path, i % 10 < 6 ? 0xc0000034 : 0, -1, 0, line, sizeof(line) );
     }
     CHECK( !wrote );
     CHECK( ios_lookup_top3( &stats, top ) == 3 );
     CHECK( !strcmp( stats.paths[top[0]].path, "\\??\\C:\\game\\data\\a.pak" ) );
     CHECK( !strcmp( stats.paths[top[1]].path, "\\??\\C:\\game\\data\\b.pak" ) );
     CHECK( !strcmp( stats.paths[top[2]].path, "\\??\\C:\\game\\c.ini" ) );
-    CHECK( ios_lookup_note( &stats, t + 10000, "\\??\\C:\\x", 0, line, sizeof(line) ) == 1 );
+    CHECK( ios_lookup_note( &stats, t + 10000, "\\??\\C:\\x", 0, -1, 0, line, sizeof(line) ) == 1 );
     CHECK( !strcmp( line, "2001 lookups in 10 s; most often: \\??\\C:\\game\\data\\a.pak (1201 times, 0xc0000034), "
                           "\\??\\C:\\game\\data\\b.pak (600 times, 0), \\??\\C:\\game\\c.ini (200 times, 0)" ) );
     CHECK( stats.count == 1 );   /* the new window holds the lookup that started it */
 
     /* 2000 is not more than 2000 */
     memset( &stats, 0, sizeof(stats) );
-    for (i = 0; i < 2000; i++) ios_lookup_note( &stats, t + i, "\\??\\C:\\a", 0, line, sizeof(line) );
-    CHECK( !ios_lookup_note( &stats, t + 20000, "\\??\\C:\\a", 0, line, sizeof(line) ) );
+    for (i = 0; i < 2000; i++) ios_lookup_note( &stats, t + i, "\\??\\C:\\a", 0, -1, 0, line, sizeof(line) );
+    CHECK( !ios_lookup_note( &stats, t + 20000, "\\??\\C:\\a", 0, -1, 0, line, sizeof(line) ) );
 
     /* more paths than the table holds: the loop's paths stay on top */
     memset( &stats, 0, sizeof(stats) );
@@ -290,7 +290,7 @@ static void test_lookups( void )
 
         if (i % 3 == 2) snprintf( path, sizeof(path), "\\??\\C:\\once%d", i );
         else snprintf( path, sizeof(path), "\\??\\C:\\loop%d", i % 3 );
-        ios_lookup_note( &stats, t + i, path, 0, line, sizeof(line) );
+        ios_lookup_note( &stats, t + i, path, 0, -1, 0, line, sizeof(line) );
     }
     CHECK( ios_lookup_top3( &stats, top ) == 3 );
     CHECK( !strcmp( stats.paths[top[0]].path, "\\??\\C:\\loop0" ) && stats.paths[top[0]].count == 1000 );
@@ -298,7 +298,7 @@ static void test_lookups( void )
 
     /* fewer than three paths */
     memset( &stats, 0, sizeof(stats) );
-    ios_lookup_note( &stats, t, "\\??\\C:\\only", 0, line, sizeof(line) );
+    ios_lookup_note( &stats, t, "\\??\\C:\\only", 0, -1, 0, line, sizeof(line) );
     CHECK( ios_lookup_top3( &stats, top ) == 1 && top[0] == 0 );
 }
 

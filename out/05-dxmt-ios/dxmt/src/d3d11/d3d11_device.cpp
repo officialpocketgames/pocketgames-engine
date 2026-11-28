@@ -6,12 +6,15 @@
 // QueryResourceResidency no longer abort). Upstream: DXMT a3a6e8f, MIT (see LICENSE).
 // Changed for MYIOSDECK (spec 05 item 90: the memory ledger's scopes and ring names).
 // Changed for MYIOSDECK (spec 06 round 3, item 3: shader bytecode checked before use).
+// Changed for MYIOSDECK (spec 05 item 95: the device's number; E_NOINTERFACE answers and
+// CheckFeatureSupport logged).
 #include "com/com_guid.hpp"
 #include "d3d11_bytecode_check.hpp"
 #include "d3d11_format_support2.hpp"
 #include "dxmt_frame_trace.hpp" // spec 05 clarification 21
 #include "dxmt_cuts.hpp"        // spec 05 clarification 73
 #include "d3d11_call_stats.hpp" // spec 05 clarification 63
+#include "d3d11_iid_names.hpp"  // spec 05 item 95
 #include "d3d11_fence.hpp"
 #include "d3d11_input_layout.hpp"
 #include "d3d11_interfaces.hpp"
@@ -60,7 +63,7 @@ friend class MTLD3D11DXGIDevice;
 public:
   MTLD3D11DeviceImpl(
       MTLDXGIObject<IMTLDXGIDevice> *container, IMTLDXGIAdapter *pAdapter, D3D_FEATURE_LEVEL FeatureLevel,
-      UINT FeatureFlags, Device &device
+      UINT FeatureFlags, Device &device, unsigned number
   ) :
       container_(container),
       feature_level_(FeatureLevel),
@@ -71,6 +74,7 @@ public:
       depthstencil_states_(this),
       device_(device),
       d3dmt_(static_cast<ID3D11Device *>(this), mutex) {
+    d11log_number = number; // MYIOSDECK spec 05 item 95: before the immediate context is made
     commandlist_pool_ = InitializeCommandListPool(this);
     pipeline_cache_ = InitializePipelineCache(this);
     context_ = InitializeImmediateContext(this, device_.queue());
@@ -703,6 +707,8 @@ public:
   CheckFeatureSupport(D3D11_FEATURE Feature, void *pFeatureSupportData,
                       UINT FeatureSupportDataSize) override {
     D11_DEVICE_CALL(CheckFeatureSupport);
+    // MYIOSDECK spec 05 item 95: the query and its answer, the first 20 per process
+    const HRESULT hr = [&]() -> HRESULT {
     switch (Feature) {
     // Format support queries are special in that they use in-out
     // structs
@@ -745,6 +751,13 @@ public:
       return features_.GetFeatureData(Feature, FeatureSupportDataSize,
                                        pFeatureSupportData);
     }
+    }();
+    d11log::NoteFirst(d11log::Kind::FeatureSupport, false, [&] {
+      return d11log::FeatureLine(
+          d11log_number, uint32_t(Feature), int32_t(hr), pFeatureSupportData, size_t(FeatureSupportDataSize)
+      );
+    });
+    return hr;
   }
 
   HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT *pDataSize,
@@ -1215,11 +1228,11 @@ public:
   friend class MTLDXGIMetalLayerFactory;
 
   MTLD3D11DXGIDevice(std::unique_ptr<Device> &&device, IMTLDXGIAdapter *adapter,
-                     D3D_FEATURE_LEVEL feature_level, UINT feature_flags)
+                     D3D_FEATURE_LEVEL feature_level, UINT feature_flags, unsigned number)
       : adapter_(adapter), device(std::move(device)),
         cmd_queue_(this->device->queue()),
         d3d11_device_(this, adapter, feature_level, feature_flags,
-                      *this->device.get()) {
+                      *this->device.get(), number) {
     if (adapter_->GetLocalD3DKMT()) {
       D3DKMT_CREATEDEVICE create = {};
       create.hAdapter = adapter_->GetLocalD3DKMT();
@@ -1275,6 +1288,9 @@ public:
       *ppvObject = ref_and_cast<ID3D11Multithread>(&d3d11_device_.d3dmt_);
       return S_OK;
     }
+
+    // MYIOSDECK spec 05 item 95: every E_NOINTERFACE answer, once per interface and device
+    d11log::NoteQueryMiss("the device", d3d11_device_.d11log_number, riid);
 
     if (riid == __uuidof(ID3D11Debug))
       return E_NOINTERFACE;
@@ -1399,8 +1415,8 @@ private:
 Com<IMTLDXGIDevice> CreateD3D11Device(std::unique_ptr<Device> &&device,
                                       IMTLDXGIAdapter *adapter,
                                       D3D_FEATURE_LEVEL feature_level,
-                                      UINT feature_flags) {
+                                      UINT feature_flags, unsigned number) {
   return Com<IMTLDXGIDevice>::transfer(new MTLD3D11DXGIDevice(
-      std::move(device), adapter, feature_level, feature_flags));
+      std::move(device), adapter, feature_level, feature_flags, number));
 };
 } // namespace dxmt

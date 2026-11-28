@@ -3,6 +3,7 @@
 // Changed for MYIOSDECK (spec 05 item 91: on iOS shared textures go through the app's share table,
 // never fail only because sharing isn't available, get a minimal keyed mutex, and are logged).
 // Changed for MYIOSDECK (spec 05 item 94: the automatic mip clamp by DXMT's texture total, any format).
+// Changed for MYIOSDECK (spec 05 item 95: the share lines name the device; the first 20 D3DKMT results).
 #include "util_bitness.hpp"
 #include "com/com_pointer.hpp"
 #include "d3d11_device.hpp"
@@ -33,9 +34,7 @@ namespace dxmt {
 /* MYIOSDECK spec 05 item 91: each D3DKMT call of the sharing paths, with its result */
 static void
 NoteKmt(const char *call, NTSTATUS status, const std::string &detail) {
-  share::Note(
-      std::string(call) + (status ? " failed" : ""), status != 0, share::KmtLine(call, uint32_t(status), detail)
-  );
+  share::NoteKmtResult(call, uint32_t(status), detail); // spec 05 item 95: the first 20 in full
 }
 #define DXMT_NOTE_KMT(call, status, detail) NoteKmt(call, status, detail)
 #else
@@ -578,8 +577,8 @@ CreateSharedDeviceTextureIOS(
 
   auto line = [&](const std::string &outcome) {
     return share::TextureLine(
-        finalDesc.Width, DescHeight(finalDesc), TraceDxgiFormat(finalDesc.Format), finalDesc.MiscFlags,
-        finalDesc.BindFlags, outcome
+        pDevice->d11log_number, finalDesc.Width, DescHeight(finalDesc), TraceDxgiFormat(finalDesc.Format),
+        finalDesc.MiscFlags, finalDesc.BindFlags, outcome
     );
   };
 
@@ -614,12 +613,9 @@ CreateSharedDeviceTextureIOS(
     create.Flags.CreateShared = 1;
     create.Flags.NtSecuritySharing = !!(finalDesc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE);
     NTSTATUS status = D3DKMTCreateAllocation2(&create);
-    share::Note(
-        status ? "D3DKMTCreateAllocation2 failed" : "D3DKMTCreateAllocation2", status != 0,
-        share::KmtLine(
-            "D3DKMTCreateAllocation2", uint32_t(status),
-            "share key " + std::to_string(key) + (status ? std::string() : ", " + ShareHandleText(create.hGlobalShare))
-        )
+    share::NoteKmtResult( // spec 05 item 95: the first 20 D3DKMT results in full
+        "D3DKMTCreateAllocation2", uint32_t(status),
+        "share key " + std::to_string(key) + (status ? std::string() : ", " + ShareHandleText(create.hGlobalShare))
     );
     if (status)
       why = "D3DKMTCreateAllocation2 failed";
@@ -831,7 +827,7 @@ ImportSharedTextureInternal(
 #ifdef DXMT_IOS
     share::Note(
         "open shared mismatch", true,
-        share::OpenLine("texture", handle, "mismatch", "its description isn't valid on this device")
+        share::OpenLine("texture", pDevice->d11log_number, handle, "mismatch", "its description isn't valid on this device")
     );
 #endif
     return E_INVALIDARG;
@@ -847,15 +843,15 @@ ImportSharedTextureInternal(
   auto allocation = texture->import(MachPort, &found);
   const std::string key_text = "share key " + std::to_string(MachPort);
   if (!allocation) {
-    share::Note("open shared missing", true, share::OpenLine("texture", handle, "missing", key_text));
+    share::Note("open shared missing", true, share::OpenLine("texture", pDevice->d11log_number, handle, "missing", key_text));
     return E_INVALIDARG;
   }
   const std::string diff = share::DescriptionDiff(share::DescOf(info), share::DescOf(found));
   if (!diff.empty()) {
-    share::Note("open shared mismatch", true, share::OpenLine("texture", handle, "mismatch", diff));
+    share::Note("open shared mismatch", true, share::OpenLine("texture", pDevice->d11log_number, handle, "mismatch", diff));
     return E_INVALIDARG;
   }
-  share::Note("open shared found", false, share::OpenLine("texture", handle, "found", key_text));
+  share::Note("open shared found", false, share::OpenLine("texture", pDevice->d11log_number, handle, "found", key_text));
 #else
   auto allocation = texture->import(MachPort);
   if (!allocation)
@@ -870,12 +866,16 @@ ImportSharedTextureInternal(
 /* The mach port (macOS: through the bootstrap server) or the share key (iOS, MYIOSDECK spec 05
    item 91: the name in the runtime data) that the creator left for an opener. */
 static bool
-LookUpShared(const SharedResourceData &runtimeData, const std::string &handle, mach_port_t *port) {
+LookUpShared(
+    const SharedResourceData &runtimeData, const std::string &handle, mach_port_t *port,
+    [[maybe_unused]] unsigned device /* MYIOSDECK spec 05 item 95: the opening device */
+) {
 #ifdef DXMT_IOS
   uint32_t key = 0;
   if (!share::ParseShareName(runtimeData.mach_port_name, sizeof(runtimeData.mach_port_name), &key)) {
     share::Note(
-        "open shared missing", true, share::OpenLine("texture", handle, "missing", "no share key in its runtime data")
+        "open shared missing", true,
+        share::OpenLine("texture", device, handle, "missing", "no share key in its runtime data")
     );
     return false;
   }
@@ -969,7 +969,7 @@ ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void
   D3DKMTDestroyAllocation(&destroy);
 
   mach_port_t mach_port;
-  if (!LookUpShared(runtimeData, handle, &mach_port))
+  if (!LookUpShared(runtimeData, handle, &mach_port, pDevice->d11log_number))
     return E_INVALIDARG;
 
   return ImportSharedByDimension(pDevice, runtimeData, mach_port, riid, ppTexture, handle);
@@ -1047,7 +1047,7 @@ ImportSharedTextureFromNtHandle(MTLD3D11Device *pDevice, HANDLE hResource, REFII
   }
 
   mach_port_t mach_port;
-  if (!LookUpShared(runtimeData, handle, &mach_port))
+  if (!LookUpShared(runtimeData, handle, &mach_port, pDevice->d11log_number))
     return E_INVALIDARG;
 
   return ImportSharedByDimension(pDevice, runtimeData, mach_port, riid, ppTexture, handle);

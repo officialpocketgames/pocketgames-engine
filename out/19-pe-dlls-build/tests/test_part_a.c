@@ -17,6 +17,7 @@
 #include "compile_failure_dump.h"
 #include "load_drawable_guard.h"
 #include "format_check_log.h"
+#include "blitter_link_log.h"
 
 /* nsi_fallback.h's pending requests work on a fake OVERLAPPED and fake events */
 struct fake_event
@@ -910,6 +911,52 @@ static void test_format_check_log(void)
                     "attachable, resource type 1: GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT, GL error GL_INVALID_OPERATION\n" ) );
 }
 
+/* ---- wined3d: the GLSL blitter's link failure log (A26) ---- */
+
+static void test_blitter_link_log(void)
+{
+    char line[BLITTER_LINK_LOG_LINE_SIZE], small[8], text[600];
+    unsigned int i, bits = 0;
+
+    /* the fixups' names by value (wined3d's enum complex_fixup), one bit each */
+    CHECK( !strcmp( blitter_link_log_fixup_name( 0 ), "none" ) );
+    CHECK( !strcmp( blitter_link_log_fixup_name( 4 ), "P8" ) );
+    CHECK( !strcmp( blitter_link_log_fixup_name( 6 ), "YUV" ) );
+    CHECK( !strcmp( blitter_link_log_fixup_name( 7 ), "unknown" ) );
+    for (i = 0; i < 7; i++)
+    {
+        CHECK( !(bits & blitter_link_log_bit( i )) );
+        bits |= blitter_link_log_bit( i );
+    }
+    CHECK_EQ_U( blitter_link_log_bit( 31 ), 0x80000000u );
+    CHECK_EQ_U( blitter_link_log_bit( 1000 ), 0x80000000u );
+
+    /* the first line with more than blanks, without its line end */
+    blitter_link_log_first_line( "Link failed: fragment shader not compiled\nmore\n", line, sizeof(line) );
+    CHECK( !strcmp( line, "Link failed: fragment shader not compiled" ) );
+    blitter_link_log_first_line( "\r\n  \n\t ERROR: 0:3: 'sampler1D' : Illegal use of reserved word\r\nx", line, sizeof(line) );
+    CHECK( !strcmp( line, "ERROR: 0:3: 'sampler1D' : Illegal use of reserved word" ) );
+    blitter_link_log_first_line( "", line, sizeof(line) );
+    CHECK( !strcmp( line, "(empty link log)" ) );
+    blitter_link_log_first_line( NULL, line, sizeof(line) );
+    CHECK( !strcmp( line, "(empty link log)" ) );
+    blitter_link_log_first_line( " \n\r\n", line, sizeof(line) );
+    CHECK( !strcmp( line, "(empty link log)" ) );
+    /* cut to the buffer, NUL-terminated */
+    blitter_link_log_first_line( "abcdefghijkl", small, sizeof(small) );
+    CHECK( !strcmp( small, "abcdefg" ) );
+    blitter_link_log_first_line( NULL, small, sizeof(small) );
+    CHECK( !strcmp( small, "(empty " ) );
+    memset( text, 'x', sizeof(text) - 1 );
+    text[sizeof(text) - 1] = 0;
+    blitter_link_log_first_line( text, line, sizeof(line) );
+    CHECK_EQ_U( strlen( line ), BLITTER_LINK_LOG_LINE_SIZE - 1 );
+
+    /* the log line */
+    snprintf( text, sizeof(text), BLITTER_LINK_LOG_FORMAT, blitter_link_log_fixup_name( 4 ), "link invalid" );
+    CHECK( !strcmp( text, "[wined3d] blitter program for fixup P8 failed to link: link invalid\n" ) );
+}
+
 int main(void)
 {
     test_tick();
@@ -925,6 +972,7 @@ int main(void)
     test_compile_dump_a25();
     test_load_drawable_guard();
     test_format_check_log();
+    test_blitter_link_log();
     if (failures)
     {
         fprintf( stderr, "test_part_a: %d failure(s)\n", failures );

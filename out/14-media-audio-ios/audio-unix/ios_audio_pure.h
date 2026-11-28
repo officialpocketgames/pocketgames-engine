@@ -81,7 +81,13 @@ struct ia_shared
     uint64_t missing_frames;
     uint64_t phase;              /* the read position's fraction, 1/rd frames; the mixer's own */
     uint32_t phase_reset;        /* atomic: set by start, reset and set_sample_rate */
+    uint32_t peak;               /* atomic: the largest |sample| the mixer read since the last
+                                    ia_take_peak, in 1/32768 of full scale (round 6 item 9) */
 };
+
+/* the stream's peak since the last call, 0..1 (more when the data itself goes past full
+ * scale), and starts a new window */
+float ia_take_peak( struct ia_shared *s );
 
 struct ia_mixer
 {

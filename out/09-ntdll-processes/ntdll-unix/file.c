@@ -140,6 +140,10 @@
 #include "wine/list.h"
 #include "wine/debug.h"
 #include "unix_private.h"
+#ifdef WINE_IOS
+#include "ios_dircache.h"   /* MYIOSDECK (spec 09 round 8, 12) */
+#include "ios_diag_pure.h"  /* the [files] calls */
+#endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(file);
 WINE_DECLARE_DEBUG_CHANNEL(winediag);
@@ -3090,12 +3094,55 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
 }
 
 
+#ifdef WINE_IOS
+/* MYIOSDECK (spec 09 round 8, 12): a directory entry's name as find_file_in_dir's scan compares
+ * it: the same UTF-16 conversion, upper-cased per unit as wcsnicmp does */
+static int ios_dircache_fold( const char *name, uint16_t *out, int max )
+{
+    WCHAR buffer[MAX_DIR_ENTRY_LEN];
+    int i, ret = ntdll_umbstowcs( name, strlen( name ), buffer, MAX_DIR_ENTRY_LEN );
+
+    if (ret > max) ret = max;
+    for (i = 0; i < ret; i++) out[i] = ntdll_towupper( buffer[i] );
+    return ret;
+}
+
+/* the cache's answer for name in the directory unix_name (relative to root_fd): IOS_DC_FOUND
+ * with the real name appended at pos, IOS_DC_NOT_FOUND, or IOS_DC_UNCACHED (scan as before) */
+static int ios_dircache_lookup( int root_fd, char *unix_name, int pos, const WCHAR *name, int length )
+{
+    static LONG configured;
+    uint16_t key[MAX_DIR_ENTRY_LEN];
+    char real[MAX_DIR_ENTRY_LEN * 3 + 1];
+    int i, ret;
+
+    if (length <= 0 || length > MAX_DIR_ENTRY_LEN) return IOS_DC_UNCACHED;
+    if (!__atomic_load_n( &configured, __ATOMIC_ACQUIRE ))
+    {
+        ios_dircache_config( ios_dircache_fold, 4096, 64u << 20 );
+        __atomic_store_n( &configured, 1, __ATOMIC_RELEASE );
+    }
+    for (i = 0; i < length; i++) key[i] = ntdll_towupper( name[i] );
+    ret = ios_dircache_find( root_fd, unix_name, key, length, real, sizeof(real) );
+    if (ret == IOS_DC_FOUND)
+    {
+        if (strlen( real ) > MAX_DIR_ENTRY_LEN + 1) return IOS_DC_UNCACHED;  /* the scan's room */
+        unix_name[pos - 1] = '/';
+        strcpy( unix_name + pos, real );
+    }
+    return ret;
+}
+#endif
+
 /***********************************************************************
  *           find_file_in_dir
  *
  * Find a file in a directory the hard way, by doing a case-insensitive search.
  * The file found is appended to unix_name at pos.
  * There must be at least MAX_DIR_ENTRY_LEN+2 chars available at pos.
+ * MYIOSDECK (spec 09 round 8, 12): a name that isn't 8.3-looking is looked up in the directory
+ * cache first (ios_dircache.c), which answers from the directory's names as read once, while
+ * the directory is unchanged; the scan below is for the rest.
  */
 static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const WCHAR *name, int length,
                                   BOOLEAN check_case )
@@ -3129,6 +3176,19 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
 #endif
 
     if (!is_name_8_dot_3 && !get_dir_case_sensitivity( root_fd, unix_name )) goto not_found;
+
+#ifdef WINE_IOS
+    /* MYIOSDECK (spec 09 round 8, 12): where today's scan would run, the cache answers first */
+    if (!is_name_8_dot_3)
+    {
+        switch (ios_dircache_lookup( root_fd, unix_name, pos, name, length ))
+        {
+        case IOS_DC_FOUND:     return STATUS_SUCCESS;
+        case IOS_DC_NOT_FOUND: goto not_found;
+        default:               break;   /* uncached: scan */
+        }
+    }
+#endif
 
     /* now look for it through the directory */
 
@@ -4769,6 +4829,9 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
     BOOL name_hidden = FALSE;
     BOOL created = FALSE;
     unsigned int status;
+#ifdef WINE_IOS
+    ULONG64 ios_start_us = ios_files_clock_us();   /* MYIOSDECK (spec 09 round 8, 12) */
+#endif
 
     TRACE( "handle=%p access=%08x name=%s objattr=%08x root=%p sec=%p io=%p alloc_size=%p "
            "attr=%08x sharing=%08x disp=%d options=%08x ea=%p.0x%08x\n",
@@ -4859,8 +4922,12 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
     if (status != STATUS_SUCCESS)
         ios_s17_log_failed_open( api, status, disposition, access, options, sharing, unix_name,
                                  attr->ObjectName );
-    /* MYIOSDECK (spec 09 round 4, 3): NtOpenFile counts as a lookup */
-    if (api && !strcmp( api, "NtOpenFile" )) ios_files_lookup( attr->ObjectName, status );
+    /* MYIOSDECK (spec 09 round 4, 3; round 8, 12): NtOpenFile and NtCreateFile count as lookups */
+    if (api) ios_files_lookup( attr->ObjectName, status, strcmp( api, "NtOpenFile" ) ? IOS_LOOKUP_CREATE : IOS_LOOKUP_OPEN,
+                               ios_start_us );
+    /* round 8 (12): a new entry: its folder's cached names go (its mtime would say so too) */
+    if (status == STATUS_SUCCESS && io->Information == FILE_CREATED && unix_name)
+        ios_dircache_forget_parent( unix_name );
 #endif
     free( unix_name );
     free( nt_name.Buffer );
@@ -4987,7 +5054,12 @@ NTSTATUS WINAPI NtDeleteFile( OBJECT_ATTRIBUTES *attr )
         if (!(status = open_unix_file( &handle, unix_name, GENERIC_READ | GENERIC_WRITE | DELETE, &new_attr,
                                        0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
                                        FILE_DELETE_ON_CLOSE, NULL, 0 )))
+        {
             NtClose( handle );
+#ifdef WINE_IOS
+            ios_dircache_forget_parent( unix_name );   /* MYIOSDECK (spec 09 round 8, 12): it's gone */
+#endif
+        }
     }
     free( unix_name );
     free( nt_name.Buffer );
@@ -5005,6 +5077,9 @@ NTSTATUS WINAPI NtQueryFullAttributesFile( const OBJECT_ATTRIBUTES *attr,
     unsigned int status;
     UNICODE_STRING nt_name;
     OBJECT_ATTRIBUTES new_attr = *attr;
+#ifdef WINE_IOS
+    ULONG64 ios_start_us = ios_files_clock_us();   /* MYIOSDECK (spec 09 round 8, 12) */
+#endif
 
     if (!(status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, FILE_OPEN, TRUE )))
     {
@@ -5022,7 +5097,7 @@ NTSTATUS WINAPI NtQueryFullAttributesFile( const OBJECT_ATTRIBUTES *attr,
 #ifdef WINE_IOS
     /* MYIOSDECK (spec 17 C2 addendum): failures, within the failed-open budgets */
     if (status) ios_s17_log_failed_query( "NtQueryFullAttributesFile", status, unix_name, attr->ObjectName );
-    ios_files_lookup( attr->ObjectName, status );   /* spec 09 round 4 (3) */
+    ios_files_lookup( attr->ObjectName, status, IOS_LOOKUP_QUERY_FULL_ATTRIBUTES, ios_start_us );   /* spec 09 round 4 (3) */
 #endif
     free( unix_name );
     free( nt_name.Buffer );
@@ -5039,6 +5114,9 @@ NTSTATUS WINAPI NtQueryAttributesFile( const OBJECT_ATTRIBUTES *attr, FILE_BASIC
     unsigned int status;
     UNICODE_STRING nt_name;
     OBJECT_ATTRIBUTES new_attr = *attr;
+#ifdef WINE_IOS
+    ULONG64 ios_start_us = ios_files_clock_us();   /* MYIOSDECK (spec 09 round 8, 12) */
+#endif
 
     if (!(status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, FILE_OPEN, TRUE )))
     {
@@ -5056,7 +5134,7 @@ NTSTATUS WINAPI NtQueryAttributesFile( const OBJECT_ATTRIBUTES *attr, FILE_BASIC
 #ifdef WINE_IOS
     /* MYIOSDECK (spec 17 C2 addendum): failures, within the failed-open budgets */
     if (status) ios_s17_log_failed_query( "NtQueryAttributesFile", status, unix_name, attr->ObjectName );
-    ios_files_lookup( attr->ObjectName, status );   /* spec 09 round 4 (3) */
+    ios_files_lookup( attr->ObjectName, status, IOS_LOOKUP_QUERY_ATTRIBUTES, ios_start_us );   /* spec 09 round 4 (3) */
 #endif
     free( unix_name );
     free( nt_name.Buffer );
@@ -5583,6 +5661,12 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
             status = get_nt_and_unix_names( &attr, &nt_name, &unix_name, FILE_OPEN_IF, TRUE );
             if (status == STATUS_SUCCESS || status == STATUS_NO_SUCH_FILE)
             {
+#ifdef WINE_IOS
+                /* MYIOSDECK (spec 09 round 8, 12): the folder it leaves, forgotten after the rename */
+                char *old_unix_name = NULL;
+
+                if (server_get_unix_name( handle, &old_unix_name )) old_unix_name = NULL;
+#endif
                 SERVER_START_REQ( set_fd_name_info )
                 {
                     req->handle   = wine_server_obj_handle( handle );
@@ -5595,6 +5679,14 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
                     status = wine_server_call( req );
                 }
                 SERVER_END_REQ;
+#ifdef WINE_IOS
+                if (!status)
+                {
+                    ios_dircache_forget_parent( unix_name );
+                    if (old_unix_name) ios_dircache_forget_parent( old_unix_name );
+                }
+                free( old_unix_name );
+#endif
 
             }
             free( unix_name );
@@ -5640,6 +5732,9 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
                     status  = wine_server_call( req );
                 }
                 SERVER_END_REQ;
+#ifdef WINE_IOS
+                if (!status) ios_dircache_forget_parent( unix_name );   /* MYIOSDECK (spec 09 round 8, 12) */
+#endif
 
             }
             free( unix_name );

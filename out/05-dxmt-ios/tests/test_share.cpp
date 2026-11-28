@@ -458,21 +458,28 @@ TestNames() {
 
 void
 TestLines() {
+  /* spec 05 item 95: the creating or opening device in each line */
   CHECK(
-      share::TextureLine(1280, 720, "B8G8R8A8_UNORM", 0x2, 0x28, "handle 0x40000042, share key 3") ==
-      "[d3d11] shared texture 1280x720 B8G8R8A8_UNORM misc 0x2 bind 0x28 -> handle 0x40000042, share key 3"
+      share::TextureLine(2, 1280, 720, "B8G8R8A8_UNORM", 0x2, 0x28, "handle 0x40000042, share key 3") ==
+      "[d3d11] shared texture 1280x720 B8G8R8A8_UNORM misc 0x2 bind 0x28 on device 2 -> handle 0x40000042, share "
+      "key 3"
   );
   CHECK(
-      share::OpenLine("texture", "handle 0x40000042", "found", "share key 3") ==
-      "[d3d11] open shared handle 0x40000042: found (share key 3)"
+      share::OpenLine("texture", 1, "handle 0x40000042", "found", "share key 3") ==
+      "[d3d11] open shared handle 0x40000042 on device 1: found (share key 3)"
   );
   CHECK(
-      share::OpenLine("texture", "handle 0x40000042", "mismatch", "width 640 vs 1280") ==
-      "[d3d11] open shared handle 0x40000042: mismatch (width 640 vs 1280)"
+      share::OpenLine("texture", 1, "handle 0x40000042", "mismatch", "width 640 vs 1280") ==
+      "[d3d11] open shared handle 0x40000042 on device 1: mismatch (width 640 vs 1280)"
   );
   CHECK(
-      share::OpenLine("fence", "NT handle 0x1c", "missing", "") == "[d3d11] open shared fence NT handle 0x1c: missing"
+      share::OpenLine("fence", 2, "NT handle 0x1c", "missing", "") ==
+      "[d3d11] open shared fence NT handle 0x1c on device 2: missing"
   );
+  CHECK(share::FenceLine(2, "not shareable (no D3DKMT device)") ==
+        "[d3d11] shared fence on device 2 -> not shareable (no D3DKMT device)");
+  CHECK(share::TextureLine(0, 4, 4, "R8_UNORM", 0, 0, "x") ==
+        "[d3d11] shared texture 4x4 R8_UNORM misc 0x0 bind 0x0 on device ? -> x");
   CHECK(
       share::KmtLine("D3DKMTCreateAllocation2", 0, "share key 3, handle 0x40000042") ==
       "[d3d11] D3DKMTCreateAllocation2 -> 0x00000000; share key 3, handle 0x40000042"
@@ -544,6 +551,26 @@ TestNoteThroughLogger() {
   CHECK_EQ(g_warn_lines.size(), 1u);
   if (g_warn_lines.size() == 1)
     CHECK(g_warn_lines[0] == "[d3d11] open shared handle 0x9: missing");
+}
+
+/* Spec 05 item 95: the first 20 D3DKMT results each in full, once (a kind's first by item 91's
+   log, the rest by the item 95 limiter); after them item 91's rule alone. */
+void
+TestKmtFirstLines() {
+  g_warn_lines.clear();
+  g_info_lines.clear();
+  for (unsigned i = 0; i < 25; i++)
+    share::NoteKmtResult("D3DKMTOpenResource2", 0, "handle " + std::to_string(i));
+  CHECK_EQ(g_info_lines.size(), 20u);
+  if (g_info_lines.size() == 20) {
+    CHECK(g_info_lines[0] == "[d3d11] D3DKMTOpenResource2 -> 0x00000000; handle 0");
+    CHECK(g_info_lines[19] == "[d3d11] D3DKMTOpenResource2 -> 0x00000000; handle 19");
+  }
+  share::NoteKmtResult("D3DKMTQueryResourceInfo", 0xC000000Du, "handle 7"); // a new kind: item 91's first
+  CHECK_EQ(g_warn_lines.size(), 1u);
+  share::NoteKmtResult("D3DKMTQueryResourceInfo", 0xC000000Du, "handle 8"); // counted, not written
+  CHECK_EQ(g_warn_lines.size(), 1u);
+  CHECK_EQ(g_info_lines.size(), 20u);
 }
 
 /* ---- the keyed mutex with a fake texture ---------------------------------------------------- */
@@ -646,6 +673,7 @@ main() {
   TestLines();
   TestShareLog();
   TestNoteThroughLogger();
+  TestKmtFirstLines();
   TestKeyedMutex();
   return TestSummary("test_share");
 }

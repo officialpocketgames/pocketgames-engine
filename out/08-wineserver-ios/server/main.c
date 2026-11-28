@@ -294,6 +294,7 @@ int wineserver_main( int argc, char *argv[] )
     static int started;
 
     ios_block_server_signals();  /* Part B2 (again at the start of the main loop) */
+    ios_watchdog_start();        /* clarification 13: this thread is the one it watches */
     ios_begin_run();
     server_argv0 = argv[0];
     parse_options( argc, argv, "d::fhk::p::vw", long_options, option_callback );

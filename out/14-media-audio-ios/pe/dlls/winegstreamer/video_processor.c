@@ -15,9 +15,10 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
-/* Changed for MYIOSDECK (2026, spec 14 round 6 item 7): ProcessOutput logs a failed output
- * sample allocation and the first failed result, and falls back to system-memory output samples
- * when the D3D sample allocator fails (vp_output.c). Upstream file: Wine 11.4. */
+/* Changed for MYIOSDECK (2026, spec 14 round 6 items 7 and 8): ProcessOutput logs a failed
+ * output sample allocation and the first failed result, falls back to system-memory output
+ * samples when the D3D sample allocator fails, and logs how the program first reads its output
+ * samples (vp_output.c). Upstream file: Wine 11.4. */
 
 #include "gst_private.h"
 #include "vp_output.h"
@@ -98,6 +99,7 @@ struct video_processor
     IMFVideoSampleAllocatorEx *allocator;
     IMFVideoSampleAllocatorEx *sys_allocator;   /* MYIOSDECK: system-memory samples after a D3D failure */
     struct vpo_state vpo;
+    struct vp_read_log *read_log;               /* MYIOSDECK, round 6 item 8; never freed */
 };
 
 static void update_video_aperture(MFVideoInfo *input_info, MFVideoInfo *output_info)
@@ -281,6 +283,272 @@ static void video_processor_vpo_info(struct video_processor *processor, struct v
     info->device_manager = !!processor->device_manager;
     info->shared = shared || shared_nomutex;
     info->samples = video_processor_sample_count(processor);
+}
+
+/* MYIOSDECK, spec 14 round 6 item 8: how the program reads the output samples. Each output
+ * sample handed out (and each buffer the program then gets from it) is given a copy of its own
+ * vtable in which the read calls go through a forwarder that logs the first call of each kind
+ * per processor (vp_output.c). The objects stay mfplat's (no proxy, the same COM identity). The
+ * copies and the per-processor log state are never freed: pooled samples outlive the processor.
+ * The processor's own reads (inside wg_transform_read_mf) are not logged. */
+enum vp_hook_kind { VP_HOOK_SAMPLE, VP_HOOK_BUFFER, VP_HOOK_2D, VP_HOOK_DXGI };
+
+struct vp_read_log
+{
+    struct vpo_reads reads;
+};
+
+struct vp_hook
+{
+    union
+    {
+        IMFSampleVtbl sample;
+        IMFMediaBufferVtbl buffer;
+        IMF2DBuffer2Vtbl buffer2d;
+        IMFDXGIBufferVtbl dxgi;
+    } vtbl;                       /* first: an object's lpVtbl points at its hook */
+    const void *orig;             /* the object's own vtable */
+    struct vp_read_log *log;
+    BOOL d3d;                     /* from the D3D allocator (else the system-memory fallback) */
+    enum vp_hook_kind kind;
+    struct vp_hook *next;
+};
+
+static SRWLOCK vp_hook_lock = SRWLOCK_INIT;
+static struct vp_hook *vp_hooks;
+static INIT_ONCE vp_tls_once = INIT_ONCE_STATIC_INIT;
+static DWORD vp_inside_tls = TLS_OUT_OF_INDEXES;
+
+static BOOL WINAPI vp_tls_init(INIT_ONCE *once, void *param, void **context)
+{
+    vp_inside_tls = TlsAlloc();
+    return TRUE;
+}
+
+static void vp_set_inside(BOOL inside)
+{
+    InitOnceExecuteOnce(&vp_tls_once, vp_tls_init, NULL, NULL);
+    if (vp_inside_tls != TLS_OUT_OF_INDEXES)
+        TlsSetValue(vp_inside_tls, inside ? (void *)1 : NULL);
+}
+
+static BOOL vp_inside(void)
+{
+    DWORD error;
+    BOOL inside;
+
+    if (vp_inside_tls == TLS_OUT_OF_INDEXES)
+        return FALSE;
+    error = GetLastError();
+    inside = !!TlsGetValue(vp_inside_tls);
+    SetLastError(error);
+    return inside;
+}
+
+static inline struct vp_hook *vp_hook_of(void *iface)
+{
+    return *(struct vp_hook **)iface;
+}
+
+static void vp_log_read(struct vp_hook *hook, enum vpo_read what, HRESULT hr, const struct vpo_read_args *args)
+{
+    vpo_log_read(&hook->log->reads, &video_processor_vpo_ops, NULL, what, hook->d3d, hr, args);
+}
+
+static void vp_hook_buffer(IMFMediaBuffer *buffer, struct vp_read_log *log, BOOL d3d);
+
+static HRESULT WINAPI vp_sample_GetBufferByIndex(IMFSample *iface, DWORD index, IMFMediaBuffer **buffer)
+{
+    struct vp_hook *hook = vp_hook_of(iface);
+    struct vpo_read_args args = {0};
+    HRESULT hr = ((const IMFSampleVtbl *)hook->orig)->GetBufferByIndex(iface, index, buffer);
+
+    if (!vp_inside())
+    {
+        args.index = index;
+        vp_log_read(hook, VPO_READ_GET_BUFFER, hr, &args);
+        if (SUCCEEDED(hr) && buffer && *buffer)
+            vp_hook_buffer(*buffer, hook->log, hook->d3d);
+    }
+    return hr;
+}
+
+static HRESULT WINAPI vp_sample_ConvertToContiguousBuffer(IMFSample *iface, IMFMediaBuffer **buffer)
+{
+    struct vp_hook *hook = vp_hook_of(iface);
+    struct vpo_read_args args = {0};
+    HRESULT hr = ((const IMFSampleVtbl *)hook->orig)->ConvertToContiguousBuffer(iface, buffer);
+
+    if (!vp_inside())
+    {
+        vp_log_read(hook, VPO_READ_CONTIGUOUS, hr, &args);
+        if (SUCCEEDED(hr) && buffer && *buffer)
+            vp_hook_buffer(*buffer, hook->log, hook->d3d);
+    }
+    return hr;
+}
+
+static HRESULT WINAPI vp_buffer_Lock(IMFMediaBuffer *iface, BYTE **data, DWORD *max_length, DWORD *current_length)
+{
+    struct vp_hook *hook = vp_hook_of(iface);
+    struct vpo_read_args args = {0};
+    HRESULT hr = ((const IMFMediaBufferVtbl *)hook->orig)->Lock(iface, data, max_length, current_length);
+
+    if (!vp_inside())
+    {
+        if (SUCCEEDED(hr))
+        {
+            args.a = max_length ? *max_length : 0;
+            args.b = current_length ? *current_length : 0;
+        }
+        vp_log_read(hook, VPO_READ_LOCK, hr, &args);
+    }
+    return hr;
+}
+
+static HRESULT WINAPI vp_2d_Lock2D(IMF2DBuffer2 *iface, BYTE **scanline0, LONG *pitch)
+{
+    struct vp_hook *hook = vp_hook_of(iface);
+    struct vpo_read_args args = {0};
+    HRESULT hr = ((const IMF2DBuffer2Vtbl *)hook->orig)->Lock2D(iface, scanline0, pitch);
+
+    if (!vp_inside())
+    {
+        if (SUCCEEDED(hr) && pitch)
+            args.pitch = *pitch;
+        vp_log_read(hook, VPO_READ_LOCK2D, hr, &args);
+    }
+    return hr;
+}
+
+static HRESULT WINAPI vp_2d_Lock2DSize(IMF2DBuffer2 *iface, MF2DBuffer_LockFlags flags, BYTE **scanline0,
+        LONG *pitch, BYTE **buffer_start, DWORD *buffer_length)
+{
+    struct vp_hook *hook = vp_hook_of(iface);
+    struct vpo_read_args args = {0};
+    HRESULT hr = ((const IMF2DBuffer2Vtbl *)hook->orig)->Lock2DSize(iface, flags, scanline0, pitch,
+            buffer_start, buffer_length);
+
+    if (!vp_inside())
+    {
+        args.a = flags;
+        if (SUCCEEDED(hr))
+        {
+            args.pitch = pitch ? *pitch : 0;
+            args.b = buffer_length ? *buffer_length : 0;
+        }
+        vp_log_read(hook, VPO_READ_LOCK2DSIZE, hr, &args);
+    }
+    return hr;
+}
+
+static HRESULT WINAPI vp_dxgi_GetResource(IMFDXGIBuffer *iface, REFIID riid, void **object)
+{
+    struct vp_hook *hook = vp_hook_of(iface);
+    struct vpo_read_args args = {0};
+    HRESULT hr = ((const IMFDXGIBufferVtbl *)hook->orig)->GetResource(iface, riid, object);
+
+    if (!vp_inside())
+    {
+        args.iid = (const struct vpo_guid *)riid;
+        vp_log_read(hook, VPO_READ_GET_RESOURCE, hr, &args);
+    }
+    return hr;
+}
+
+static HRESULT WINAPI vp_dxgi_GetSubresourceIndex(IMFDXGIBuffer *iface, UINT *index)
+{
+    struct vp_hook *hook = vp_hook_of(iface);
+    struct vpo_read_args args = {0};
+    HRESULT hr = ((const IMFDXGIBufferVtbl *)hook->orig)->GetSubresourceIndex(iface, index);
+
+    if (!vp_inside())
+    {
+        if (SUCCEEDED(hr) && index)
+            args.index = *index;
+        vp_log_read(hook, VPO_READ_SUBRESOURCE, hr, &args);
+    }
+    return hr;
+}
+
+static size_t vp_vtbl_size(enum vp_hook_kind kind)
+{
+    switch (kind)
+    {
+    case VP_HOOK_SAMPLE: return sizeof(IMFSampleVtbl);
+    case VP_HOOK_BUFFER: return sizeof(IMFMediaBufferVtbl);
+    case VP_HOOK_2D: return sizeof(IMF2DBuffer2Vtbl);
+    default: return sizeof(IMFDXGIBufferVtbl);
+    }
+}
+
+/* points the interface's vtable at this processor's hook of its own vtable */
+static void vp_patch(void *iface, enum vp_hook_kind kind, struct vp_read_log *log, BOOL d3d)
+{
+    const void **lpvtbl = iface;
+    const void *orig;
+    struct vp_hook *hook;
+
+    AcquireSRWLockExclusive(&vp_hook_lock);
+    orig = *lpvtbl;
+    for (hook = vp_hooks; hook; hook = hook->next)
+        if ((const void *)&hook->vtbl == orig)
+        {
+            orig = hook->orig;   /* already hooked (a pooled object): its own vtable */
+            break;
+        }
+    for (hook = vp_hooks; hook; hook = hook->next)
+        if (hook->orig == orig && hook->log == log && hook->d3d == d3d && hook->kind == kind)
+            break;
+    if (!hook && (hook = calloc(1, sizeof(*hook))))
+    {
+        memcpy(&hook->vtbl, orig, vp_vtbl_size(kind));
+        switch (kind)
+        {
+        case VP_HOOK_SAMPLE:
+            hook->vtbl.sample.GetBufferByIndex = vp_sample_GetBufferByIndex;
+            hook->vtbl.sample.ConvertToContiguousBuffer = vp_sample_ConvertToContiguousBuffer;
+            break;
+        case VP_HOOK_BUFFER:
+            hook->vtbl.buffer.Lock = vp_buffer_Lock;
+            break;
+        case VP_HOOK_2D:
+            hook->vtbl.buffer2d.Lock2D = vp_2d_Lock2D;
+            hook->vtbl.buffer2d.Lock2DSize = vp_2d_Lock2DSize;
+            break;
+        case VP_HOOK_DXGI:
+            hook->vtbl.dxgi.GetResource = vp_dxgi_GetResource;
+            hook->vtbl.dxgi.GetSubresourceIndex = vp_dxgi_GetSubresourceIndex;
+            break;
+        }
+        hook->orig = orig;
+        hook->log = log;
+        hook->d3d = d3d;
+        hook->kind = kind;
+        hook->next = vp_hooks;
+        vp_hooks = hook;
+    }
+    if (hook)
+        *lpvtbl = &hook->vtbl;
+    ReleaseSRWLockExclusive(&vp_hook_lock);
+}
+
+static void vp_hook_buffer(IMFMediaBuffer *buffer, struct vp_read_log *log, BOOL d3d)
+{
+    IMF2DBuffer2 *buffer2d;
+    IMFDXGIBuffer *dxgi;
+
+    vp_patch(buffer, VP_HOOK_BUFFER, log, d3d);
+    if (SUCCEEDED(IMFMediaBuffer_QueryInterface(buffer, &IID_IMF2DBuffer2, (void **)&buffer2d)))
+    {
+        vp_patch(buffer2d, VP_HOOK_2D, log, d3d);
+        IMF2DBuffer2_Release(buffer2d);
+    }
+    if (SUCCEEDED(IMFMediaBuffer_QueryInterface(buffer, &IID_IMFDXGIBuffer, (void **)&dxgi)))
+    {
+        vp_patch(dxgi, VP_HOOK_DXGI, log, d3d);
+        IMFDXGIBuffer_Release(dxgi);
+    }
 }
 
 static struct video_processor *impl_from_IMFTransform(IMFTransform *iface)
@@ -804,7 +1072,10 @@ static HRESULT WINAPI video_processor_ProcessOutput(IMFTransform *iface, DWORD f
         IMFSample_AddRef(output_sample);
     }
 
-    if (FAILED(hr = wg_transform_read_mf(impl->wg_transform, output_sample, impl->output_info.cbSize, &samples->dwStatus, NULL)))
+    vp_set_inside(TRUE);   /* MYIOSDECK: the processor's own reads aren't the program's */
+    hr = wg_transform_read_mf(impl->wg_transform, output_sample, impl->output_info.cbSize, &samples->dwStatus, NULL);
+    vp_set_inside(FALSE);
+    if (FAILED(hr))
     {
         vpo_output_result(&impl->vpo, &video_processor_vpo_ops, impl, "video processor", hr);
         goto done;
@@ -813,6 +1084,11 @@ static HRESULT WINAPI video_processor_ProcessOutput(IMFTransform *iface, DWORD f
 
     if (provide_samples)
     {
+        /* MYIOSDECK, round 6 item 8: see how the program reads it */
+        if (!impl->read_log)
+            impl->read_log = calloc(1, sizeof(*impl->read_log));
+        if (impl->read_log)
+            vp_patch(output_sample, VP_HOOK_SAMPLE, impl->read_log, !impl->vpo.fallback);
         samples->pSample = output_sample;
         IMFSample_AddRef(output_sample);
     }

@@ -66,6 +66,9 @@ $cxx $flags -DDXMT_NATIVE=1 -I"$src/airconv" -I"$src/winemetal" -o "$build/test_
   "$here/test_integer_rt_formats.cpp"
 $cxx $flags -pthread $native_flags -I"$src/dxmt" -I"$src/util" -I"$src/winemetal" \
   -o "$build/test_scheduler_lifetime" "$here/test_scheduler_lifetime.cpp"
+# Spec 07 clarification 10: a device's threads end before its DLLs go.
+$cxx $flags -pthread $native_flags -I"$src/dxmt" -I"$src/util" -I"$src/winemetal" \
+  -o "$build/test_thread_end" "$here/test_thread_end.cpp"
 $cxx $flags $native_flags -I"$src/winemetal" -o "$build/test_metal_reference" "$here/test_metal_reference.cpp"
 $cxx $flags -I"$src/d3d11" -I"$src/airconv" -o "$build/test_shader_bitcode" "$here/test_shader_bitcode.cpp"
 $cxx $flags -pthread $native_flags -I"$src/dxmt" -I"$src/util" -I"$src/winemetal" -I"$src/airconv" \
@@ -90,7 +93,8 @@ $cxx $flags -pthread $native_flags -I"$src/dxmt" -I"$src/util" -I"$src/winemetal
   -I"$src/airconv" -I"$src/d3d11" -I"$src/dxgi" \
   -o "$build/test_share" "$here/test_share.cpp" "$src/d3d11/d3d11_share.cpp" "$src/dxmt/dxmt_texture.cpp" \
   "$src/dxmt/dxmt_allocation.cpp" "$src/dxmt/dxmt_mem_ledger.cpp" "$src/dxmt/dxmt_bc_emulation.cpp" \
-  "$src/dxmt/dxmt_bc_decode.cpp" "$src/util/util_guest_memory.cpp" "$src/util/util_bloom.cpp"
+  "$src/dxmt/dxmt_bc_decode.cpp" "$src/util/util_guest_memory.cpp" "$src/util/util_bloom.cpp" \
+  "$src/d3d11/d3d11_device_log.cpp"
 # Spec 05 clarification 12: when the shader cache's lookups are logged, and what a cache
 # database holds (on small SQLite databases; the system's libsqlite3 with the declarations in
 # tests/sqlite3-api, so no SQLite development package is needed; skipped without the library).
@@ -130,6 +134,12 @@ $cxx $flags -I"$src/dxmt" -o "$build/test_serialize" "$here/test_serialize.cpp"
 # Spec 05 clarification 63: the Direct3D 11 call statistics' report, the lists against the
 # headers' vtables (C, so the headers declare each vtable as a struct); round 17's cuts.
 $cxx $flags -I"$src/d3d11" -I"$src/util" -o "$build/test_d3d11_call_stats" "$here/test_d3d11_call_stats.cpp"
+# Spec 05 item 96: the display-settings call lines, their limit, nesting and DXMT's own calls.
+$cxx $flags -pthread $native_flags -I"$src/dxgi" -I"$src/d3d11" -I"$src/util" -o "$build/test_display_log" \
+  "$here/test_display_log.cpp"
+# Spec 05 item 95: the device numbers, the miss, handle and feature lines, the once-per-kind limits.
+$cxx $flags -pthread $native_flags -I"$src/d3d11" -I"$src/util" -o "$build/test_d3d11_device_log" \
+  "$here/test_d3d11_device_log.cpp"
 $cc -std=c11 -O1 -Wall -Wextra -Werror -I"$native/windows" -I"$native/directx" -I"$src/d3d11" \
   -o "$build/test_d3d11_call_list" "$here/test_d3d11_call_list.c"
 $cxx $flags $native_flags -I"$src/d3d11" -I"$src/dxmt" -o "$build/test_d3d11_cuts" "$here/test_d3d11_cuts.cpp"
@@ -141,6 +151,8 @@ $cxx $flags $native_flags -I"$src/d3d9" -I"$src/airconv" -o "$build/test_d3d9_ve
 # dcls, and the Direct3D 9 draw's frame-trace lines.
 $cxx $flags $native_flags -I"$src/d3d9" -I"$src/airconv" -o "$build/test_d3d9_frame_trace" \
   "$here/test_d3d9_frame_trace.cpp"
+# Spec 07 clarification 11: the capability answers, the first caps, the shaders created.
+$cxx $flags $native_flags -I"$src/d3d9" -o "$build/test_d3d9_caps_log" "$here/test_d3d9_caps_log.cpp"
 # Spec 05 round 18: a polled Direct3D 11 query parks (items 80-83).
 $cxx $flags -pthread -I"$src/dxmt" -I"$src/util" -I"$src/d3d11" -o "$build/test_d3d11_query_park" \
   "$here/test_d3d11_query_park.cpp"
@@ -185,6 +197,7 @@ status=0
 "$build/test_d3d9_adapter" || status=1
 "$build/test_d3d9_vertex_input" || status=1
 "$build/test_d3d9_frame_trace" || status=1
+"$build/test_d3d9_caps_log" || status=1
 "$build/test_d3d9_call_stats" || status=1
 "$build/test_log_cap" || status=1
 "$build/test_d3d9_call_list" || status=1
@@ -196,6 +209,7 @@ sh "$here/check-d3d9-call-sites.sh" "$src/d3d9" || status=1
 "$build/test_chunk_slots" || status=1
 "$build/test_integer_rt_formats" || status=1
 "$build/test_scheduler_lifetime" || status=1
+"$build/test_thread_end" || status=1
 "$build/test_metal_reference" || status=1
 "$build/test_shader_bitcode" || status=1
 "$build/test_core_fixes" || status=1
@@ -219,6 +233,8 @@ sh "$here/check-ios-sources-mach-ports.sh" "$src/winemetal/unix" || status=1
 "$build/test_proc_objects" || status=1
 "$build/test_serialize" || status=1
 "$build/test_d3d11_call_stats" || status=1
+"$build/test_d3d11_device_log" || status=1
+"$build/test_display_log" || status=1
 "$build/test_d3d11_call_list" || status=1
 sh "$here/check-d3d11-call-sites.sh" "$src/d3d11" || status=1
 "$build/test_d3d11_cuts" || status=1

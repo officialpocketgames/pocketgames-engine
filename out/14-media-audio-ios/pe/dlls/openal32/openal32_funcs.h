@@ -39,7 +39,7 @@
     OA(alGetDouble,            OA_CTX, 0x00) \
     OA(alGetError,             OA_CTX, 0x00) \
     OA(alIsExtensionPresent,   OA_CTX, 0x01) \
-    OA(alGetProcAddress,       OA_PE,  0x00) \
+    OA(alGetProcAddress,       OA_PE,  0x01) \
     OA(alGetEnumValue,         OA_CTX, 0x01) \
     OA(alListenerf,            OA_CTX, 0x00) \
     OA(alListener3f,           OA_CTX, 0x00) \
@@ -110,7 +110,7 @@
     OA(alcCloseDevice,         0,      0x00) \
     OA(alcGetError,            0,      0x00) \
     OA(alcIsExtensionPresent,  0,      0x02) \
-    OA(alcGetProcAddress,      OA_PE,  0x00) \
+    OA(alcGetProcAddress,      OA_PE,  0x02) \
     OA(alcGetEnumValue,        0,      0x02) \
     OA(alcGetString,           OA_STR, 0x04) \
     OA(alcGetIntegerv,         0,      0x08) \

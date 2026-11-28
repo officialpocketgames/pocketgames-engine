@@ -158,7 +158,12 @@ ALfloat AL_API alGetFloat( ALenum param ) { return RF( C1( alGetFloat, I(param) 
 ALdouble AL_API alGetDouble( ALenum param ) { return RD( C1( alGetDouble, I(param) ) ); }
 ALenum AL_API alGetError( void ) { return (ALenum)C0( alGetError ); }
 ALboolean AL_API alIsExtensionPresent( const ALchar *name ) { return (ALboolean)C1( alIsExtensionPresent, P(name) ); }
-void * AL_API alGetProcAddress( const ALchar *name ) { return name ? (void *)GetProcAddress( openal32_module, name ) : NULL; }
+void * AL_API alGetProcAddress( const ALchar *name )
+{
+    void *proc = name ? (void *)GetProcAddress( openal32_module, name ) : NULL;
+    C2( alGetProcAddress, P(name), I(proc != NULL) );   /* logged by the unix side, once per name */
+    return proc;
+}
 ALenum AL_API alGetEnumValue( const ALchar *name ) { return (ALenum)C1( alGetEnumValue, P(name) ); }
 
 void AL_API alListenerf( ALenum param, ALfloat v ) { C2( alListenerf, I(param), F(v) ); }
@@ -235,7 +240,12 @@ ALCdevice * AL_API alcOpenDevice( const ALCchar *name ) { return (ALCdevice *)(U
 ALCboolean AL_API alcCloseDevice( ALCdevice *device ) { return (ALCboolean)C1( alcCloseDevice, H(device) ); }
 ALCenum AL_API alcGetError( ALCdevice *device ) { return (ALCenum)C1( alcGetError, H(device) ); }
 ALCboolean AL_API alcIsExtensionPresent( ALCdevice *device, const ALCchar *name ) { return (ALCboolean)C2( alcIsExtensionPresent, H(device), P(name) ); }
-void * AL_API alcGetProcAddress( ALCdevice *device, const ALCchar *name ) { return name ? (void *)GetProcAddress( openal32_module, name ) : NULL; }
+void * AL_API alcGetProcAddress( ALCdevice *device, const ALCchar *name )
+{
+    void *proc = name ? (void *)GetProcAddress( openal32_module, name ) : NULL;
+    C3( alcGetProcAddress, H(device), P(name), I(proc != NULL) );   /* logged by the unix side, once per name */
+    return proc;
+}
 ALCenum AL_API alcGetEnumValue( ALCdevice *device, const ALCchar *name ) { return (ALCenum)C2( alcGetEnumValue, H(device), P(name) ); }
 const ALCchar * AL_API alcGetString( ALCdevice *device, ALCenum param ) { return oa_string( OAF_alcGetString, 2, H(device), I(param), 0 ); }
 void AL_API alcGetIntegerv( ALCdevice *device, ALCenum param, ALCsizei size, ALCint *values ) { C4( alcGetIntegerv, H(device), I(param), I(size), P(values) ); }
