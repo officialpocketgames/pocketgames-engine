@@ -3,6 +3,8 @@
 //
 // Spec 08 clarification 13: the watchdog's decisions (see ios_watchdog_rules.h). No system calls.
 
+#include <stddef.h>
+
 #include "ios_watchdog_rules.h"
 
 int ios_wd_check( struct ios_wd_state *st, unsigned long long now, unsigned long long count,
@@ -46,6 +48,39 @@ int ios_wd_check( struct ios_wd_state *st, unsigned long long now, unsigned long
         st->fq_dumped = fq_serial;  /* once per force quit */
     }
     return actions;
+}
+
+const char *ios_wd_esr_class( unsigned int esr )
+{
+    switch ((esr >> 26) & 0x3f)
+    {
+    case 0x00: return "unknown reason";
+    case 0x07: return "SIMD/FP access";
+    case 0x0e: return "illegal execution state";
+    case 0x15: return "system call";
+    case 0x18: return "system register access";
+    case 0x20: return "instruction abort (lower EL)";
+    case 0x21: return "instruction abort";
+    case 0x22: return "pc alignment fault";
+    case 0x24: return "data abort (lower EL)";
+    case 0x25: return "data abort";
+    case 0x26: return "sp alignment fault";
+    case 0x2c: return "floating-point exception";
+    case 0x3c: return "breakpoint instruction";
+    default:   return NULL;
+    }
+}
+
+int ios_wd_esr_is_fault( unsigned int esr )
+{
+    switch ((esr >> 26) & 0x3f)
+    {
+    case 0x0e: case 0x20: case 0x21: case 0x22: case 0x24: case 0x25: case 0x26: case 0x2c:
+    case 0x3c:
+        return 1;
+    default:
+        return 0;
+    }
 }
 
 static unsigned int add_entry( unsigned long long *out, unsigned int n, unsigned int max,

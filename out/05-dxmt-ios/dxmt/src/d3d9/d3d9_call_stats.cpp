@@ -140,6 +140,41 @@ NoteShaderCreated(uint32_t token) {
   Tick();
 }
 
+/* Clarification 14 */
+d9caps::FormatAnswerLog &
+ProcessFormatLog() {
+  static d9caps::FormatAnswerLog log;
+  return log;
+}
+
+d9caps::MultiSampleLog &
+ProcessMultiSampleLog() {
+  static d9caps::MultiSampleLog log;
+  return log;
+}
+
+void
+NoteFormatAnswer(uint32_t adapter, uint32_t device_type, uint32_t adapter_format, uint32_t usage, uint32_t rtype,
+                 uint32_t format, int32_t hr) {
+  d9caps::FormatKey key;
+  key.adapter = adapter;
+  key.device_type = device_type;
+  key.adapter_format = adapter_format;
+  key.usage = usage;
+  key.rtype = rtype;
+  key.format = format;
+  key.hr = hr;
+  if (ProcessFormatLog().take(key, NowNs()))
+    Logger::info(d9caps::FormatAnswerLine(key));
+  Tick();
+}
+
+void
+NoteMultiSampleAnswer(uint32_t format, uint32_t type, int32_t hr) {
+  ProcessMultiSampleLog().take(format, type, hr, NowNs());
+  Tick();
+}
+
 /* Clarification 7: from a failing call and from every Present (clarification 8: the shader
    creates' counts too; clarification 11: the capability checks' count and the shaders-created
    summary, also from a check answered and a shader created). */
@@ -149,8 +184,12 @@ Tick() {
   ShaderFailLog &vs = ProcessShaderLog(false), &ps = ProcessShaderLog(true);
   d9caps::CheckLog &checks = ProcessCheckLog();
   d9caps::ShaderCounts &created = ProcessShaderCounts();
+  d9caps::FormatAnswerLog &formats = ProcessFormatLog();     // clarification 14
+  d9caps::MultiSampleLog &samples = ProcessMultiSampleLog(); // clarification 14
   const uint64_t checks_due = checks.dueNs(), created_due = created.dueNs();
-  if (!limiter.pending() && !vs.pending() && !ps.pending() && !checks_due && !created_due)
+  const uint64_t formats_due = formats.dueNs(), samples_due = samples.dueNs();
+  if (!limiter.pending() && !vs.pending() && !ps.pending() && !checks_due && !created_due && !formats_due &&
+      !samples_due)
     return;
   const uint64_t now = NowNs();
   for (const auto &line : limiter.repeatLines(now))
@@ -168,6 +207,15 @@ Tick() {
   if (created_due && now >= created_due) {
     std::string line = created.line(now);
     if (!line.empty())
+      Logger::info(line);
+  }
+  if (formats_due && now >= formats_due) {
+    std::string line = formats.countLine(now);
+    if (!line.empty())
+      Logger::info(line);
+  }
+  if (samples_due && now >= samples_due) {
+    for (const auto &line : samples.lines(now))
       Logger::info(line);
   }
 }

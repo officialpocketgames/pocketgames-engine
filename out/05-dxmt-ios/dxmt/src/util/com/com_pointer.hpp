@@ -50,13 +50,27 @@ template <typename T> struct ComRef_<T, false> {
   static void decRef(T *ptr) { ptr->ReleasePrivate(); }
 };
 
+/* Changed for MYIOSDECK (spec 05, the build 109 regression): on ARM64EC a Com is returned in a
+   register. Returned through a hidden pointer, clang 22 names a function's ARM64EC entry thunk
+   as if it returned an integer, so a function returning a Com by value shares its thunk name
+   with plain functions of the same parameters, the COM methods among them, and the copy the
+   linker keeps may be its argument-shifting one (tests/arm64ec_thunks.py). The same macro is
+   in util_rc_ptr.hpp and winemetal/Metal.hpp. */
+#ifndef DXMT_ARM64EC_TRIVIAL_ABI
+#if defined(__clang__) && (defined(__arm64ec__) || defined(_M_ARM64EC))
+#define DXMT_ARM64EC_TRIVIAL_ABI [[clang::trivial_abi]]
+#else
+#define DXMT_ARM64EC_TRIVIAL_ABI
+#endif
+#endif
+
 /**
  * \brief COM pointer
  *
  * Implements automatic reference
  * counting for COM objects.
  */
-template <typename T, bool Public = true> class Com {
+template <typename T, bool Public = true> class DXMT_ARM64EC_TRIVIAL_ABI Com {
   using ComRef = ComRef_<T, Public>;
 
   template <typename T2, bool Public2> friend class Com;

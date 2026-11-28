@@ -6,6 +6,11 @@
  * Changed for MYIOSDECK (spec 19 A20): "<<" and ">>" are the tokens T_LSHIFT and T_RSHIFT
  * (preproc.y evaluates them in #if expressions); "<<=" and ">>=" stay text.
  *
+ * Changed for MYIOSDECK (spec 19 A27): only "defined" in an #if or #elif (or in a macro expanded
+ * there) marks the next identifier as its operand, and the mark ends with the line. 1.19 also
+ * set it for "defined" in a #define body and kept it until the next #if or #elif, whose first
+ * identifier then wasn't expanded (an object-like macro there evaluated to 0, silently).
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -471,6 +476,10 @@ int yylex(YYSTYPE *lval, YYLTYPE *lloc, yyscan_t scanner)
 
             if (ctx->last_was_newline)
             {
+                /* MYIOSDECK (spec 19 A27): a "defined" without its operand doesn't reach into
+                 * the next line */
+                ctx->last_was_defined = false;
+
                 switch (token)
                 {
                     case T_DEFINE:
@@ -496,7 +505,9 @@ int yylex(YYSTYPE *lval, YYLTYPE *lloc, yyscan_t scanner)
             ctx->last_was_newline = (token == T_NEWLINE);
         }
 
-        if (ctx->current_directive && token == T_DEFINED)
+        /* MYIOSDECK (spec 19 A27): only where "defined" is an operator; in a #define body it is
+         * text, and its mark would otherwise keep the next #if's first identifier unexpanded */
+        if ((ctx->current_directive == T_IF || ctx->current_directive == T_ELIF) && token == T_DEFINED)
             ctx->last_was_defined = true;
 
         func_state = ctx->current_directive ? &ctx->directive_func : &ctx->text_func;

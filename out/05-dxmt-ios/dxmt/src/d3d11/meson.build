@@ -1,4 +1,4 @@
-# Changed for MYIOSDECK (spec 05 clarification 63: d3d11_call_stats.cpp; item 91: d3d11_share.cpp; item 95: d3d11_device_log.cpp). Upstream: DXMT a3a6e8f, MIT (see LICENSE).
+# Changed for MYIOSDECK (spec 05 clarification 63: d3d11_call_stats.cpp; item 91: d3d11_share.cpp; item 95: d3d11_device_log.cpp; the build 109 regression: d3d11_fault_log.cpp). Upstream: DXMT a3a6e8f, MIT (see LICENSE).
 d3d11_res = wrc_generator.process('version.rc')
 
 d3d11_src = [
@@ -32,6 +32,7 @@ d3d11_src = [
   'd3d11_fence.cpp',
   'd3d11_share.cpp', # MYIOSDECK spec 05 item 91
   'd3d11_device_log.cpp', # MYIOSDECK spec 05 item 95
+  'd3d11_fault_log.cpp', # MYIOSDECK spec 05, the build 109 regression
 ]
 
 d3d10_src = [

@@ -16,6 +16,7 @@
 #include <mach/semaphore.h>
 
 #include "ios_server.h"
+#include "ios_sigmask.h"
 
 /* contract Section A */
 int wineserver_ready = 0;
@@ -79,11 +80,10 @@ void ios_set_ready(void)
 
 void ios_block_server_signals(void)
 {
-    sigset_t all;
-
-    /* The Windows threads' handlers assume a Windows thread; none may run on this one. */
-    sigfillset( &all );
-    pthread_sigmask( SIG_BLOCK, &all, NULL );
+    /* The Windows threads' handlers assume a Windows thread; no asynchronous signal may run on
+     * this one. Item 14: the synchronous ones (SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP,
+     * SIGABRT) stay unblocked, so a fault in the server ends in a crash, not in a spin. */
+    ios_apply_server_sigmask();
 }
 
 /* ---- Part C1: injected client connections ---- */

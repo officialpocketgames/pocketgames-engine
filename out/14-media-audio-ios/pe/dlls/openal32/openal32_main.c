@@ -311,3 +311,22 @@ BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, void *reserved )
     }
     return TRUE;
 }
+
+/* ---------------------------------------------------------------- EAX (round 6 item 10) */
+
+ALenum AL_API EAXSet( const GUID *property_set, ALuint property, ALuint source, ALvoid *value, ALuint size )
+{
+    return (ALenum)C5( EAXSet, P(property_set), property, source, P(value), size );
+}
+ALenum AL_API EAXGet( const GUID *property_set, ALuint property, ALuint source, ALvoid *value, ALuint size )
+{
+    return (ALenum)C5( EAXGet, P(property_set), property, source, P(value), size );
+}
+ALboolean AL_API EAXSetBufferMode( ALsizei n, const ALuint *buffers, ALint value )
+{
+    return (ALboolean)C3( EAXSetBufferMode, I(n), P(buffers), I(value) );
+}
+ALenum AL_API EAXGetBufferMode( ALuint buffer, ALint *reserved )
+{
+    return (ALenum)C2( EAXGetBufferMode, buffer, P(reserved) );
+}

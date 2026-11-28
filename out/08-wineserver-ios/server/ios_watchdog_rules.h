@@ -46,4 +46,13 @@ extern unsigned int ios_wd_walk( unsigned long long pc, unsigned long long lr, u
                                  unsigned long long sp, ios_wd_read_fn read, void *ctx,
                                  unsigned long long *out, unsigned int max );
 
+/* Item 14 (build 109): what the exception syndrome (ESR_EL1 as ARM_EXCEPTION_STATE64 gives it)
+ * of the thread's last exception says, from its exception class (bits 31:26, Arm ARM D17.2.37):
+ * a name ("data abort", "instruction abort", "system call", ...), or NULL for a class this
+ * doesn't name. */
+extern const char *ios_wd_esr_class( unsigned int esr );
+/* 1 if that exception was a fault (an abort, an alignment fault or a breakpoint): a stall whose
+ * pc sits at such a fault is a fault loop, not a wait */
+extern int ios_wd_esr_is_fault( unsigned int esr );
+
 #endif /* MYIOSDECK_SERVER_IOS_WATCHDOG_RULES_H */

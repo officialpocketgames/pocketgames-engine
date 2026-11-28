@@ -143,6 +143,41 @@
 #ifdef WINE_IOS
 #include "ios_dircache.h"   /* MYIOSDECK (spec 09 round 8, 12) */
 #include "ios_diag_pure.h"  /* the [files] calls */
+#include "ios_negcache.h"   /* MYIOSDECK (spec 09 item 13) */
+
+/* MYIOSDECK (spec 09 item 13): the negative path cache's key of an absolute NT path, folded as
+ * the lookup compares names (ntdll_towupper per unit); 0 when the path isn't cached: relative to
+ * a RootDirectory handle, too long, or in the case-sensitive \??\unix namespace */
+static int ios_negcache_key( const OBJECT_ATTRIBUTES *attr, uint16_t *key, int max )
+{
+    const UNICODE_STRING *name = attr ? attr->ObjectName : NULL;
+    int i, len;
+
+    if (!name || attr->RootDirectory || !name->Buffer) return 0;
+    len = name->Length / sizeof(WCHAR);
+    if (len <= 0 || len > max) return 0;
+    for (i = 0; i < len; i++) key[i] = ntdll_towupper( name->Buffer[i] );
+    if (len >= 8 && key[0] == '\\' && key[3] == '\\' && key[4] == 'U' && key[5] == 'N' && key[6] == 'I' &&
+        key[7] == 'X' && (len == 8 || key[8] == '\\'))
+        return 0;
+    return len;
+}
+
+/* item 13: a path appeared (ntdll created, renamed or linked it): it and what's under it go */
+static void ios_negcache_forget_attr( const OBJECT_ATTRIBUTES *attr )
+{
+    uint16_t key[IOS_NEGCACHE_MAX_KEY];
+    int len = ios_negcache_key( attr, key, IOS_NEGCACHE_MAX_KEY );
+
+    if (len) ios_negcache_forget_prefix( key, len );
+    else if (attr && attr->ObjectName && (attr->RootDirectory || attr->ObjectName->Length))
+        ios_negcache_forget_all();   /* a relative or uncached name: can't tell which */
+}
+
+static BOOL ios_negcache_status( NTSTATUS status )
+{
+    return status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND;
+}
 #endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(file);
@@ -4831,6 +4866,10 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
     unsigned int status;
 #ifdef WINE_IOS
     ULONG64 ios_start_us = ios_files_clock_us();   /* MYIOSDECK (spec 09 round 8, 12) */
+    /* MYIOSDECK (spec 09 item 13): opening a path known missing is answered from the cache */
+    uint16_t nc_key[IOS_NEGCACHE_MAX_KEY];
+    unsigned int nc_flags = (options & FILE_OPEN_REPARSE_POINT) ? 1 : 0;
+    int nc_len = 0;
 #endif
 
     TRACE( "handle=%p access=%08x name=%s objattr=%08x root=%p sec=%p io=%p alloc_size=%p "
@@ -4844,6 +4883,18 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
 
     if (alloc_size) FIXME( "alloc_size not supported\n" );
 
+#ifdef WINE_IOS
+    if ((disposition == FILE_OPEN || disposition == FILE_OVERWRITE) && !(options & FILE_OPEN_BY_FILE_ID) &&
+        (nc_len = ios_negcache_key( attr, nc_key, IOS_NEGCACHE_MAX_KEY )) &&
+        ios_negcache_find( nc_flags, nc_key, nc_len, ios_start_us / 1000, &status ))
+    {
+        if (api) ios_files_lookup( attr->ObjectName, status, strcmp( api, "NtOpenFile" ) ? IOS_LOOKUP_CREATE
+                                                                                         : IOS_LOOKUP_OPEN,
+                                   ios_start_us );
+        return io->Status = status;
+    }
+#endif
+
     new_attr = *attr;
     if (options & FILE_OPEN_BY_FILE_ID)
     {
@@ -4852,6 +4903,11 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
     }
     else status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, disposition,
                                          options & FILE_OPEN_REPARSE_POINT );
+#ifdef WINE_IOS
+    /* item 13: a missing path, as the lookup found it, for the next 2 s */
+    if (nc_len && ios_negcache_status( status ))
+        ios_negcache_add( nc_flags, nc_key, nc_len, status, ios_files_clock_us() / 1000 );
+#endif
 
     if (status == STATUS_BAD_DEVICE_TYPE)
     {
@@ -4927,7 +4983,10 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
                                ios_start_us );
     /* round 8 (12): a new entry: its folder's cached names go (its mtime would say so too) */
     if (status == STATUS_SUCCESS && io->Information == FILE_CREATED && unix_name)
+    {
         ios_dircache_forget_parent( unix_name );
+        ios_negcache_forget_attr( attr );   /* item 13: it exists now */
+    }
 #endif
     free( unix_name );
     free( nt_name.Buffer );
@@ -5058,6 +5117,7 @@ NTSTATUS WINAPI NtDeleteFile( OBJECT_ATTRIBUTES *attr )
             NtClose( handle );
 #ifdef WINE_IOS
             ios_dircache_forget_parent( unix_name );   /* MYIOSDECK (spec 09 round 8, 12): it's gone */
+            ios_negcache_forget_attr( attr );          /* item 13, as everywhere the line above runs */
 #endif
         }
     }
@@ -5079,6 +5139,15 @@ NTSTATUS WINAPI NtQueryFullAttributesFile( const OBJECT_ATTRIBUTES *attr,
     OBJECT_ATTRIBUTES new_attr = *attr;
 #ifdef WINE_IOS
     ULONG64 ios_start_us = ios_files_clock_us();   /* MYIOSDECK (spec 09 round 8, 12) */
+    uint16_t nc_key[IOS_NEGCACHE_MAX_KEY];
+    int nc_len = ios_negcache_key( attr, nc_key, IOS_NEGCACHE_MAX_KEY );
+
+    /* MYIOSDECK (spec 09 item 13): a path known missing is answered without a system call */
+    if (nc_len && ios_negcache_find( 1, nc_key, nc_len, ios_start_us / 1000, &status ))
+    {
+        ios_files_lookup( attr->ObjectName, status, IOS_LOOKUP_QUERY_FULL_ATTRIBUTES, ios_start_us );
+        return status;
+    }
 #endif
 
     if (!(status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, FILE_OPEN, TRUE )))
@@ -5095,6 +5164,9 @@ NTSTATUS WINAPI NtQueryFullAttributesFile( const OBJECT_ATTRIBUTES *attr,
     }
     else WARN( "%s not found (%x)\n", debugstr_us(attr->ObjectName), status );
 #ifdef WINE_IOS
+    /* item 13: the lookup found it missing: for the next 2 s */
+    if (nc_len && ios_negcache_status( status ) && !unix_name)
+        ios_negcache_add( 1, nc_key, nc_len, status, ios_files_clock_us() / 1000 );
     /* MYIOSDECK (spec 17 C2 addendum): failures, within the failed-open budgets */
     if (status) ios_s17_log_failed_query( "NtQueryFullAttributesFile", status, unix_name, attr->ObjectName );
     ios_files_lookup( attr->ObjectName, status, IOS_LOOKUP_QUERY_FULL_ATTRIBUTES, ios_start_us );   /* spec 09 round 4 (3) */
@@ -5116,6 +5188,15 @@ NTSTATUS WINAPI NtQueryAttributesFile( const OBJECT_ATTRIBUTES *attr, FILE_BASIC
     OBJECT_ATTRIBUTES new_attr = *attr;
 #ifdef WINE_IOS
     ULONG64 ios_start_us = ios_files_clock_us();   /* MYIOSDECK (spec 09 round 8, 12) */
+    uint16_t nc_key[IOS_NEGCACHE_MAX_KEY];
+    int nc_len = ios_negcache_key( attr, nc_key, IOS_NEGCACHE_MAX_KEY );
+
+    /* MYIOSDECK (spec 09 item 13): a path known missing is answered without a system call */
+    if (nc_len && ios_negcache_find( 1, nc_key, nc_len, ios_start_us / 1000, &status ))
+    {
+        ios_files_lookup( attr->ObjectName, status, IOS_LOOKUP_QUERY_ATTRIBUTES, ios_start_us );
+        return status;
+    }
 #endif
 
     if (!(status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, FILE_OPEN, TRUE )))
@@ -5132,6 +5213,9 @@ NTSTATUS WINAPI NtQueryAttributesFile( const OBJECT_ATTRIBUTES *attr, FILE_BASIC
     }
     else WARN( "%s not found (%x)\n", debugstr_us(attr->ObjectName), status );
 #ifdef WINE_IOS
+    /* item 13: the lookup found it missing: for the next 2 s */
+    if (nc_len && ios_negcache_status( status ) && !unix_name)
+        ios_negcache_add( 1, nc_key, nc_len, status, ios_files_clock_us() / 1000 );
     /* MYIOSDECK (spec 17 C2 addendum): failures, within the failed-open budgets */
     if (status) ios_s17_log_failed_query( "NtQueryAttributesFile", status, unix_name, attr->ObjectName );
     ios_files_lookup( attr->ObjectName, status, IOS_LOOKUP_QUERY_ATTRIBUTES, ios_start_us );   /* spec 09 round 4 (3) */
@@ -5684,6 +5768,7 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
                 {
                     ios_dircache_forget_parent( unix_name );
                     if (old_unix_name) ios_dircache_forget_parent( old_unix_name );
+                    ios_negcache_forget_attr( &attr );   /* item 13: the target (and what's in it) exists now */
                 }
                 free( old_unix_name );
 #endif
@@ -5733,7 +5818,11 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
                 }
                 SERVER_END_REQ;
 #ifdef WINE_IOS
-                if (!status) ios_dircache_forget_parent( unix_name );   /* MYIOSDECK (spec 09 round 8, 12) */
+                if (!status)
+                {
+                    ios_dircache_forget_parent( unix_name );   /* MYIOSDECK (spec 09 round 8, 12) */
+                    ios_negcache_forget_attr( &attr );         /* item 13 */
+                }
 #endif
 
             }

@@ -151,6 +151,11 @@ const char *w32ios_foreground_reason_name( const char *set, int mouse, int inter
     return mouse ? "click" : "activated";
 }
 
+int w32ios_desktop_connect_due( int has_desktop, int connected )
+{
+    return !has_desktop && !connected;
+}
+
 uint64_t w32ios_ceiling( int wow64, uint64_t highest_user_address )
 {
     if (!wow64) return 0;

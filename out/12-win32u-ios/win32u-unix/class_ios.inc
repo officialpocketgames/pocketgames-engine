@@ -104,6 +104,19 @@ static void w32ios_initialize_client_procs( const ntuser_client_func_ptr *client
     /* B6: a 32-bit process's ntdll wrote some PEB64 pointers as 32-bit values */
     ios_wow_fixup_peb64_ptrs();
     pthread_once( once, w32ios_init_user );
+
+    /* item 16: only the session's first process ran init_user (and winstation_init); a program
+     * with no parent has no desktop yet, and a request such as get_key_state before its first
+     * window finds no queue on the server. Connect it here, once per process. */
+    if (w32ios_desktop_connect_due( NtUserGetThreadDesktop( GetCurrentThreadId() ) != 0,
+                                    ReadAcquire( &proc->desktop_connected ) ) &&
+        !InterlockedExchange( &proc->desktop_connected, 1 ))
+    {
+        winstation_init();
+        w32ios_log( "process %04x: no desktop at user32 init, %s", (unsigned int)GetCurrentProcessId(),
+                    NtUserGetThreadDesktop( GetCurrentThreadId() ) ? "connected to its window station and desktop"
+                                                                   : "connecting failed" );
+    }
 }
 
 static void w32ios_register_builtin_classes( void )

@@ -13,6 +13,7 @@
 //   cc -std=c11 -Wall -Wextra -pthread -I../ntdll-unix ../ntdll-unix/ios_pure.c
 //      ../ntdll-unix/ios_sig_pure.c ../ntdll-unix/ios_session_pure.c test_session_pure.c
 
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -217,6 +218,68 @@ static void test_rules(void)
     CHECK( c.suspended == 2 && c.kept == 2 && c.left == 1 );
 }
 
+/* ---------- spec 09 item 14: the app hears the end with its launch thread stuck ---------- */
+
+static volatile int lock_of_dead_thread = 1;   /* held by a thread that died: never released */
+static volatile int session_stuck, stop_spinning;
+static int end_reported, end_callbacks, end_code;
+static pthread_mutex_t callback_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void fake_did_exit( int code )   /* the app's wine_launched_process_did_exit */
+{
+    pthread_mutex_lock( &callback_mutex );
+    end_callbacks++;
+    end_code = code;
+    pthread_mutex_unlock( &callback_mutex );
+}
+
+/* the launch (session) thread, spinning in "guest code" on a lock a dead thread held */
+static void *session_thread( void *arg )
+{
+    (void)arg;
+    session_stuck = 1;
+    while (lock_of_dead_thread && !stop_spinning) ;
+    return NULL;
+}
+
+/* the thread ending the process, by the early path or the last-thread path (both may run) */
+static void *ending_path( void *arg )
+{
+    int lost = *(int *)arg;
+
+    if (ios_end_report( 0, lost, &end_reported ) == IOS_END_REPORT_ENDING) fake_did_exit( (int)0xc0000005 );
+    return NULL;
+}
+
+static void test_end_report(void)
+{
+    pthread_t session, ending[2];
+    int lost, r = 0, i;
+
+    /* the device's case: the launch thread spins, the process ends on another thread, the end
+     * leaves forget_leftover_threads with the launch thread suspended ("lost") */
+    pthread_create( &session, NULL, session_thread, NULL );
+    while (!session_stuck) ;
+    lost = 1;
+    for (i = 0; i < 2; i++) pthread_create( &ending[i], NULL, ending_path, &lost );
+    for (i = 0; i < 2; i++) pthread_join( ending[i], NULL );
+    CHECK( end_callbacks == 1 );                  /* the app hears it, once */
+    CHECK( end_code == (int)0xc0000005 );
+    stop_spinning = 1;
+    pthread_join( session, NULL );
+
+    /* the launch thread ends the process itself: it reports (session_return), nobody else */
+    CHECK( ios_end_report( 1, 0, &r ) == IOS_END_REPORT_SESSION );
+    CHECK( ios_end_report( 0, 0, &r ) == IOS_END_REPORT_NONE );
+    /* the launch thread left normally and waits for the end: it reports when it returns */
+    r = 0;
+    CHECK( ios_end_report( 0, 0, &r ) == IOS_END_REPORT_NONE && !r );
+    /* lost and already reported by the early path: not again from the last thread */
+    r = 0;
+    CHECK( ios_end_report( 0, 1, &r ) == IOS_END_REPORT_ENDING );
+    CHECK( ios_end_report( 0, 1, &r ) == IOS_END_REPORT_NONE );
+}
+
 int main(void)
 {
     test_tables_reuse();
@@ -224,6 +287,7 @@ int main(void)
     test_own_exiting_flag();
     test_prev_teb();
     test_rules();
+    test_end_report();
     printf( "%d checks, %d failed\n", checks, failures );
     return failures ? 1 : 0;
 }

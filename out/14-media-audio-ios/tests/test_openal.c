@@ -55,6 +55,20 @@ static ALenum f_alGetError( void ) { return al_errors_left > 0 ? (al_errors_left
 static ALboolean f_alIsExtensionPresent( const ALchar *name ) { return 0; }
 static int plays;
 static void f_alSourcePlay( ALuint id ) { plays++; }
+/* EAX (round 6 item 10) */
+static const void *eax_guid, *eax_value;
+static ALuint eax_property, eax_source, eax_size;
+static ALenum f_EAXSet( const void *g, ALuint property, ALuint source, ALvoid *value, ALuint size )
+{
+    eax_guid = g; eax_property = property; eax_source = source; eax_value = value; eax_size = size;
+    return 0;
+}
+static ALenum f_EAXGet( const void *g, ALuint property, ALuint source, ALvoid *value, ALuint size )
+{
+    eax_guid = g; eax_value = value; eax_size = size;
+    if (value && size >= 4) memcpy( value, "\x01\x02\x03\x04", 4 );
+    return 0xa004;
+}
 static uint64_t fake_now = 1000000000ull;
 static uint64_t f_clock( void ) { return fake_now; }
 static ALCboolean f_alcCloseDevice( ALCdevice *d ) { if (!d) return ALC_FALSE; closed++; return ALC_TRUE; }
@@ -76,13 +90,19 @@ static const ALCchar *f_alcGetString( ALCdevice *d, ALCenum p )
     if (p == ALC_EXTENSIONS) return "ALC_ENUMERATE_ALL_EXT ALC_EXT_CAPTURE ALC_SOFT_pause_device";
     return "x";
 }
-static void f_alcGetIntegerv( ALCdevice *d, ALCenum p, ALCsizei n, ALCint *v ) { if (p == ALC_FREQUENCY && n >= 1) *v = 48000; }
+static void f_alcGetIntegerv( ALCdevice *d, ALCenum p, ALCsizei n, ALCint *v )
+{
+    if (p == ALC_FREQUENCY && n >= 1) *v = 48000;
+    if (p == 0x1010 && n >= 1) *v = 255;   /* ALC_MONO_SOURCES */
+}
+static void f_alGenSources( ALsizei n, ALuint *ids ) { ALsizei i; for (i = 0; i < n; i++) ids[i] = 10 + i; }
+static void f_alGenBuffers( ALsizei n, ALuint *ids ) { ALsizei i; for (i = 0; i < n; i++) ids[i] = 100 + i; }
 static ALCboolean f_alcIsExtensionPresent( ALCdevice *d, const ALCchar *name ) { return ALC_TRUE; }
 static void f_alcDevicePauseSOFT( ALCdevice *d ) { pauses[dev_index( d )]++; }
 static void f_alcDeviceResumeSOFT( ALCdevice *d ) { resumes[dev_index( d )]++; }
 static const ALchar *f_alGetString( ALenum p )
 {
-    return p == AL_EXTENSIONS ? "AL_EXT_FLOAT32 AL_SOFT_callback_buffer AL_SOFT_source_latency" : "1.1 fake";
+    return p == AL_EXTENSIONS ? "AL_EXT_FLOAT32 AL_SOFT_callback_buffer EAX2.0 EAX5.0 AL_SOFT_source_latency" : "1.1 fake";
 }
 static void f_alBufferData( ALuint id, ALenum format, const ALvoid *data, ALsizei size, ALsizei freq )
 {
@@ -107,7 +127,8 @@ static struct oa_api fake =
     .alGetString = f_alGetString, .alBufferData = f_alBufferData, .alSourcefv = f_alSourcefv,
     .alSourcef = f_alSourcef,
     .alcGetError = f_alcGetError, .alGetError = f_alGetError, .alIsExtensionPresent = f_alIsExtensionPresent,
-    .alSourcePlay = f_alSourcePlay,
+    .alSourcePlay = f_alSourcePlay, .EAXSet = f_EAXSet, .EAXGet = f_EAXGet,
+    .alGenSources = f_alGenSources, .alGenBuffers = f_alGenBuffers,
 };
 const struct oa_api *oa_api = &fake;
 
@@ -228,10 +249,12 @@ int main( void )
     memset( buf, 'z', sizeof(buf) );
     CHECK_INT( C64( alcGetString, 0, ALC_DEVICE_SPECIFIER, P(buf), sizeof(buf), 0 ), 5 );
     CHECK_MEM( buf, "A\0B\0", 5 );
+    /* round 6 item 10: the answer, logged when it was copied (not at the size step) */
+    CHECK_INT( test_log_count( "[openal] alcGetString(\"ALC_DEVICE_SPECIFIER, no device\") -> \"A\" | \"B\"" ), 1 );
     C64( alcGetString, dev, ALC_EXTENSIONS, P(buf), sizeof(buf), 0 );
     CHECK( !strcmp( buf, "ALC_ENUMERATE_ALL_EXT ALC_SOFT_pause_device" ) );
     C64( alGetString, AL_EXTENSIONS, P(buf), sizeof(buf), 0, 0 );
-    CHECK( !strcmp( buf, "AL_EXT_FLOAT32 AL_SOFT_source_latency" ) );
+    CHECK( !strcmp( buf, "AL_EXT_FLOAT32 EAX2.0 EAX5.0 AL_SOFT_source_latency" ) );
     CHECK_INT( C64( alcIsExtensionPresent, dev, P("ALC_EXT_CAPTURE"), 0, 0, 0 ), ALC_FALSE );
     CHECK_INT( C64( alcIsExtensionPresent, dev, P("ALC_SOFT_pause_device"), 0, 0, 0 ), ALC_TRUE );
     memset( buf, 'z', sizeof(buf) );
@@ -307,6 +330,50 @@ int main( void )
         CHECK( !strcmp( open_names[0], "(default)" ) );
     }
     test_leave_window();
+
+    /* round 6 item 10: EAX through to OpenAL Soft (the extension names above stay listed);
+     * a 32-bit caller's GUID and value are guest addresses */
+    {
+        static const uint8_t guid[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+        uint32_t value = 7;
+
+        CHECK_INT( C64( EAXSet, P(guid), 3, 9, P(&value), 4 ), 0 );
+        CHECK( eax_guid == guid && eax_value == &value );
+        CHECK_INT( eax_property, 3 );
+        CHECK_INT( eax_source, 9 );
+        CHECK_INT( eax_size, 4 );
+        test_enter_window();
+        {
+            uint8_t *g = test_arena_alloc( 16 ), *v = test_arena_alloc( 4 );
+            memcpy( g, guid, 16 );
+            CHECK_INT( C32( EAXGet, test_guest( g ), 1, 0, test_guest( v ), 4 ), 0xa004 );
+            CHECK( eax_guid == g && eax_value == v );
+            CHECK_MEM( v, "\x01\x02\x03\x04", 4 );
+        }
+        test_leave_window();
+    }
+
+    /* round 6 item 10: what a short probe checks */
+    test_log_clear();
+    {
+        ALCint v[2] = { 0, 0 };
+        ALuint ids[4];
+        uint64_t d = C64( alcOpenDevice, 0, 0, 0, 0, 0 );
+
+        C64( alcGetIntegerv, d, 0x1010, 1, P(v), 0 );
+        C64( alcGetIntegerv, d, 0x1010, 1, P(v), 0 );
+        CHECK_INT( v[0], 255 );
+        CHECK_INT( test_log_count( "[openal] alcGetIntegerv(\"ALC_MONO_SOURCES\") -> 255" ), 1 );
+        C64( alcGetString, d, ALC_DEVICE_SPECIFIER, P(buf), sizeof(buf), 0 );
+        CHECK_INT( test_log_count( "[openal] alcGetString(\"ALC_DEVICE_SPECIFIER\") -> \"x\"" ), 1 );
+        C64( alGenSources, 3, P(ids), 0, 0, 0 );
+        C64( alGenBuffers, 0, P(ids), 0, 0, 0 );
+        C64( alSourcef, 10, 0x100a, f32bits( 1.0f ), 0, 0 );
+        CHECK_INT( test_log_count( "[openal] alGenSources(3) -> 10 11 12" ), 1 );
+        CHECK_INT( test_log_count( "[openal] alGenBuffers(0) -> nothing" ), 1 );
+        CHECK_INT( C64( alcCloseDevice, d, 0, 0, 0, 0 ), ALC_TRUE );
+        CHECK_INT( test_log_count( ", 3 al calls since it opened" ), 1 );
+    }
 
     /* round 6 item 9, the call log. Device and context calls, with result and ALC error; an
      * error the log read stays the program's */

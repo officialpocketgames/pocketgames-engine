@@ -158,6 +158,11 @@ struct ios_proc
     BOOL                       session_parked; /* the thread that called __wine_main left the
                                                   program and waits for its end (Part C2) */
     BOOL                       all_left;      /* every thread has left (the struct can go) */
+    /* spec 09 item 14: the Windows thread id of its launch (session) thread, 0: none; set when it
+     * was suspended for good, so the thread ending the process reports the end for it */
+    DWORD                      session_tid;
+    BOOL                       session_lost;
+    int                        end_reported;  /* item 14: wine_launched_process_did_exit ran for it */
 };
 
 /* ---- interfaces/wine_unix_contract.h, the names this library shares with the app ---- */
@@ -314,7 +319,9 @@ extern void ios_proc_set_main_thread( struct ios_proc *proc );
 /* C5 (ios_mach_thread.c): a thread by its Mach port name (its unix tid) */
 extern int ios_mach_thread_waiting( unsigned int port );   /* 1 blocked in the kernel, 0 not, -1 unknown */
 extern int ios_mach_thread_suspend( unsigned int port );   /* 0 when suspended */
-extern int ios_mach_thread_sp( unsigned int port, unsigned long long *sp );   /* round 4: 0 when read */
+extern int ios_mach_thread_sp( unsigned int port, unsigned long long *sp, unsigned long long *pc );   /* round 4, item 14 */
+/* spec 09 item 14 (virtual.c): the base of the image view holding the host address, or NULL */
+extern void *ios_vm_image_base( const void *addr );
 
 /* memory hooks (spec 10, at the end of virtual.c) */
 extern NTSTATUS ios_mem_reserve_wow_window( struct ios_proc *proc );

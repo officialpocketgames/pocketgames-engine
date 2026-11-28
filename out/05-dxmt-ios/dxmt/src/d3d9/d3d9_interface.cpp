@@ -7,6 +7,8 @@
 // Changed for MYIOSDECK (spec 07 clarification 8): the adapter identity, NVIDIA by default.
 // Changed for MYIOSDECK (spec 07 clarification 11): the Check* answers other than D3D_OK and the
 // first GetDeviceCaps are logged.
+// Changed for MYIOSDECK (spec 07 clarification 14): every CheckDeviceFormat answer once, the
+// multisample answers by format, and the depth formats offered as the identity's card would.
 #include "d3d9_interface.hpp"
 
 #include "Metal.hpp"
@@ -29,6 +31,37 @@
 #include <vector>
 
 namespace dxmt {
+
+/* MYIOSDECK spec 07 clarification 8: the identity (d3d9_adapter_identity.hpp), chosen once per
+   process from PG_D3D9_ADAPTER, with its line. Clarification 14: shared by GetAdapterIdentifier
+   and the depth-format answers, whichever comes first. */
+static const d9adapter::Identity &
+ProcessIdentity(WMT::Device device) {
+  static const d9adapter::Identity identity = [&] {
+    char metal_name[MAX_DEVICE_IDENTIFIER_STRING] = {};
+    device.name().getCString(metal_name, MAX_DEVICE_IDENTIFIER_STRING, WMTUTF8StringEncoding);
+    const std::string value = env::getEnvVar("PG_D3D9_ADAPTER");
+    bool malformed = false;
+    d9adapter::Identity chosen = d9adapter::Choose(value.c_str(), metal_name, &malformed);
+    if (malformed)
+      Logger::warn(d9adapter::MalformedLine(value.c_str()));
+    Logger::info(d9adapter::Line(chosen));
+    return chosen;
+  }();
+  return identity;
+}
+
+/* MYIOSDECK spec 07 clarification 14: the depth formats follow the card reported; the choice is
+   logged once */
+static d9adapter::DepthVendor
+ProcessDepthVendor(WMT::Device device) {
+  static const d9adapter::DepthVendor vendor = [&] {
+    const d9adapter::DepthVendor v = d9adapter::DepthVendorOf(ProcessIdentity(device).vendor);
+    Logger::info(d9adapter::DepthChoiceLine(v));
+    return v;
+  }();
+  return vendor;
+}
 
 // Pin Metal's own shader and pipeline cache to the per-executable
 // directory the disk shader cache uses (the d3d11 backend does the
@@ -218,17 +251,7 @@ MTLD3D9Interface::GetAdapterIdentifier(UINT Adapter, DWORD Flags, D3DADAPTER_IDE
      identity (0x106B, the same value dxgi_adapter.cpp hands back to D3D11 callers, DeviceId 1,
      the device's name, the newest-possible driver version as DXVK reports, d3d9_adapter.cpp).
      Only these fields follow from it. */
-  static const d9adapter::Identity identity = [&] {
-    char metal_name[MAX_DEVICE_IDENTIFIER_STRING] = {};
-    device.name().getCString(metal_name, MAX_DEVICE_IDENTIFIER_STRING, WMTUTF8StringEncoding);
-    const std::string value = env::getEnvVar("PG_D3D9_ADAPTER");
-    bool malformed = false;
-    d9adapter::Identity chosen = d9adapter::Choose(value.c_str(), metal_name, &malformed);
-    if (malformed)
-      Logger::warn(d9adapter::MalformedLine(value.c_str()));
-    Logger::info(d9adapter::Line(chosen));
-    return chosen;
-  }();
+  const d9adapter::Identity &identity = ProcessIdentity(device); // clarification 14: shared with Check*
   if (identity.source == d9adapter::Source::Metal)
     device.name().getCString(pIdentifier->Description, MAX_DEVICE_IDENTIFIER_STRING, WMTUTF8StringEncoding);
   else
@@ -363,8 +386,12 @@ namespace {
 // (wined3d utils.c); apps fall back to D24X8 / D16. D32F_LOCKABLE stays: it
 // is the only float depth format, used as a plain depth buffer (the unlikely
 // lock path is the separate lockable-depth feature).
+// MYIOSDECK spec 07 clarification 14: and offered under the identity reported (DF16/DF24 not
+// for NVIDIA; D15S1/D24X4S4, stored inexactly, for none; d9adapter::DepthFormatOffered).
 bool
-isDSFormat(D3DFORMAT f) {
+isDSFormat(D3DFORMAT f, d9adapter::DepthVendor vendor) {
+  if (!d9adapter::DepthFormatOffered(vendor, uint32_t(f)))
+    return false;
   switch (f) {
   case D3DFMT_D16:
   case D3DFMT_D24S8:
@@ -398,9 +425,11 @@ MTLD3D9Interface::CheckDeviceFormat(
     D3DFORMAT CheckFormat
 ) {
   D9_CALL(IDirect3D9, CheckDeviceFormat);
-  return D9_ANSWER_BEGIN { // MYIOSDECK spec 07 clarification 11
+  // MYIOSDECK spec 07 clarifications 11 and 14: every distinct answer is logged once, OK too
+  const HRESULT answer = [&]() -> HRESULT {
   if (Adapter >= m_adapterCount)
     return D3DERR_INVALIDCALL;
+  const d9adapter::DepthVendor vendor = ProcessDepthVendor(m_adapters.object(Adapter)); // clarification 14
 
   // The adapter-format validation precedes the device-type gate: a
   // D3DFMT_UNKNOWN adapter format is D3DERR_INVALIDCALL for every device
@@ -512,7 +541,7 @@ MTLD3D9Interface::CheckDeviceFormat(
   switch (RType) {
   case D3DRTYPE_SURFACE:
     if (wantDS)
-      return isDSFormat(CheckFormat) ? D3D_OK : D3DERR_NOTAVAILABLE;
+      return isDSFormat(CheckFormat, vendor) ? D3D_OK : D3DERR_NOTAVAILABLE;
     if (wantRT) {
       // 'NULL' FOURCC is a vendor-defined sentinel for a colour RT
       // slot the app binds but never writes; accepted as RT-capable
@@ -529,7 +558,7 @@ MTLD3D9Interface::CheckDeviceFormat(
     // grants it. Native advertises the pair for D3DRTYPE_TEXTURE only.
     if (Is3DcFormat(CheckFormat))
       return D3DERR_NOTAVAILABLE;
-    return (isSamplable2D(CheckFormat) || isDSFormat(CheckFormat)) ? D3D_OK : D3DERR_NOTAVAILABLE;
+    return (isSamplable2D(CheckFormat) || isDSFormat(CheckFormat, vendor)) ? D3D_OK : D3DERR_NOTAVAILABLE;
 
   case D3DRTYPE_TEXTURE:
   case D3DRTYPE_CUBETEXTURE:
@@ -543,7 +572,7 @@ MTLD3D9Interface::CheckDeviceFormat(
       // still works) - a deliberate probe-conservative / create-permissive split.
       if (RType == D3DRTYPE_CUBETEXTURE)
         return D3DERR_NOTAVAILABLE;
-      return isDSFormat(CheckFormat) ? D3D_OK : D3DERR_NOTAVAILABLE;
+      return isDSFormat(CheckFormat, vendor) ? D3D_OK : D3DERR_NOTAVAILABLE;
     }
     if (wantRT)
       // The 'NULL' FOURCC is RT-capable as a render-target texture too, not
@@ -557,7 +586,7 @@ MTLD3D9Interface::CheckDeviceFormat(
     // depth texture, so advertise them texturable here too (not only via the
     // DEPTHSTENCIL probe above), keeping CheckDeviceFormat consistent with the
     // create path.
-    if (!isSamplable2D(CheckFormat) && !isDSFormat(CheckFormat))
+    if (!isSamplable2D(CheckFormat) && !isDSFormat(CheckFormat, vendor))
       return D3DERR_NOTAVAILABLE;
     // Hardware mip generation renders each level down, so it needs a colour-
     // renderable format. dxmt ties autogen-capability to RT-capability: a
@@ -592,8 +621,12 @@ MTLD3D9Interface::CheckDeviceFormat(
   default:
     return D3DERR_INVALIDCALL;
   }
-  } D9_ANSWER_END(IDirect3D9, CheckDeviceFormat,
-                  d9caps::FormatCheckArgs(Adapter, DeviceType, AdapterFormat, Usage, RType, CheckFormat)); // MYIOSDECK spec 07 clarification 11
+  }();
+  d9fail::NoteFormatAnswer(
+      Adapter, uint32_t(DeviceType), uint32_t(AdapterFormat), uint32_t(Usage), uint32_t(RType), uint32_t(CheckFormat),
+      int32_t(answer)
+  ); // MYIOSDECK spec 07 clarification 14
+  return answer;
 }
 
 HRESULT STDMETHODCALLTYPE
@@ -602,7 +635,8 @@ MTLD3D9Interface::CheckDeviceMultiSampleType(
     DWORD *pQualityLevels
 ) {
   D9_CALL(IDirect3D9, CheckDeviceMultiSampleType);
-  return D9_ANSWER_BEGIN { // MYIOSDECK spec 07 clarification 11
+  // MYIOSDECK spec 07 clarification 14: every answer, one line per format (d3d9_caps_log.hpp)
+  const HRESULT answer = [&]() -> HRESULT {
   if (Adapter >= m_adapterCount)
     return D3DERR_INVALIDCALL;
   if (DeviceType != D3DDEVTYPE_HAL)
@@ -629,7 +663,10 @@ MTLD3D9Interface::CheckDeviceMultiSampleType(
   const bool is_ds = IsDepthStencilFormat(SurfaceFormat);
   WMTPixelFormat metal_fmt =
       D3DFormatToMetal(SurfaceFormat, is_ds ? D3D9FormatUsage::DepthStencil : D3D9FormatUsage::RenderTarget);
-  const bool format_ok = metal_fmt != WMTPixelFormatInvalid || IsNullFormat(SurfaceFormat);
+  // MYIOSDECK spec 07 clarification 14: a depth format the identity doesn't offer has no samples
+  const bool format_ok =
+      (metal_fmt != WMTPixelFormatInvalid || IsNullFormat(SurfaceFormat)) &&
+      (!is_ds || d9adapter::DepthFormatOffered(ProcessDepthVendor(device), uint32_t(SurfaceFormat)));
 
   HRESULT hr = D3D_OK;
   DWORD quality_levels = 1;
@@ -671,8 +708,17 @@ MTLD3D9Interface::CheckDeviceMultiSampleType(
       *pQualityLevels = 1;
   }
   return hr;
-  } D9_ANSWER_END(IDirect3D9, CheckDeviceMultiSampleType,
-                  d9caps::MultiSampleArgs(Adapter, DeviceType, SurfaceFormat, Windowed != FALSE, MultiSampleType)); // MYIOSDECK spec 07 clarification 11
+  }();
+  // the HAL's answers by format (windowed or not, they are the same); another device type's in
+  // clarification 11's log
+  if (DeviceType == D3DDEVTYPE_HAL)
+    d9fail::NoteMultiSampleAnswer(uint32_t(SurfaceFormat), uint32_t(MultiSampleType), int32_t(answer));
+  else if (answer != D3D_OK)
+    d9fail::NoteCheckAnswer(
+        "IDirect3D9::CheckDeviceMultiSampleType", int32_t(answer),
+        d9caps::MultiSampleArgs(Adapter, DeviceType, SurfaceFormat, Windowed != FALSE, MultiSampleType)
+    );
+  return answer;
 }
 
 HRESULT STDMETHODCALLTYPE
@@ -696,7 +742,8 @@ MTLD3D9Interface::CheckDepthStencilMatch(
   // (RT, DS) pair is compatible.
   // A 'NULL' colour target pairs with any real depth/stencil: a depth-only
   // pass binds NULL as the colour slot and a genuine DS attachment.
-  return ((isColorRTFormat(RenderTargetFormat) || IsNullFormat(RenderTargetFormat)) && isDSFormat(DepthStencilFormat))
+  return ((isColorRTFormat(RenderTargetFormat) || IsNullFormat(RenderTargetFormat)) &&
+          isDSFormat(DepthStencilFormat, ProcessDepthVendor(m_adapters.object(Adapter))))
              ? D3D_OK
              : D3DERR_NOTAVAILABLE;
   } D9_ANSWER_END(IDirect3D9, CheckDepthStencilMatch,

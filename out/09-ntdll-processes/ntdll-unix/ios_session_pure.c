@@ -71,3 +71,12 @@ void *ios_prev_teb_exchange( void **slot, void *self_teb, int keep_self )
 {
     return __atomic_exchange_n( slot, keep_self ? self_teb : NULL, __ATOMIC_ACQ_REL );
 }
+
+/* ---------- spec 09 item 14 ---------- */
+
+int ios_end_report( int caller_is_session, int session_lost, int *reported )
+{
+    if (!caller_is_session && !session_lost) return IOS_END_REPORT_NONE;
+    if (__atomic_exchange_n( reported, 1, __ATOMIC_ACQ_REL )) return IOS_END_REPORT_NONE;
+    return caller_is_session ? IOS_END_REPORT_SESSION : IOS_END_REPORT_ENDING;
+}

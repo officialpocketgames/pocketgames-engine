@@ -2449,12 +2449,14 @@ DECLSPEC_EXPORT void __wine_main( int argc, char *argv[] )
     if (!__atomic_load_n( &ios_teb_key_ready, __ATOMIC_ACQUIRE ))
     {
         ios_log( "__wine_main: no TEB key, nothing can run\n" );
+        ios_boot_fault_logger_remove();   /* MYIOSDECK: the logger never stays in front once back */
         ios_set_own_exit_buf( NULL );
         return;
     }
     if (argc <= 1 || !argv || !argv[1])
     {
         ios_log( "__wine_main: no program to run\n" );
+        ios_boot_fault_logger_remove();   /* MYIOSDECK: the logger never stays in front once back */
         ios_set_own_exit_buf( NULL );
         return;
     }
@@ -2463,6 +2465,7 @@ DECLSPEC_EXPORT void __wine_main( int argc, char *argv[] )
     if (!(proc = ios_proc_alloc( TRUE )) || !(proc->pp_main_argv = ios_copy_argv( argc, argv )))
     {
         ios_log( "__wine_main: out of memory\n" );
+        ios_boot_fault_logger_remove();   /* MYIOSDECK: the logger never stays in front once back */
         ios_set_own_exit_buf( NULL );
         return;
     }
@@ -2483,6 +2486,7 @@ DECLSPEC_EXPORT void __wine_main( int argc, char *argv[] )
         ios_log( "__wine_main: the app-wide set-up failed in an earlier run; restart the app\n" );
         ios_set_thread_proc( NULL );
         ios_proc_free( proc );
+        ios_boot_fault_logger_remove();   /* MYIOSDECK: the logger never stays in front once back */
         ios_set_own_exit_buf( NULL );
         return;
     }
@@ -2498,6 +2502,7 @@ DECLSPEC_EXPORT void __wine_main( int argc, char *argv[] )
             ios_log( "__wine_main: no guest window for the 32-bit program %s\n", proc->name );
             ios_set_thread_proc( NULL );
             ios_proc_free( proc );
+            ios_boot_fault_logger_remove();   /* MYIOSDECK: the logger never stays in front once back */
             ios_set_own_exit_buf( NULL );
             return;
         }

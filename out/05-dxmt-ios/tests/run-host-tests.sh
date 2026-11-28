@@ -134,6 +134,8 @@ $cxx $flags -I"$src/dxmt" -o "$build/test_serialize" "$here/test_serialize.cpp"
 # Spec 05 clarification 63: the Direct3D 11 call statistics' report, the lists against the
 # headers' vtables (C, so the headers declare each vtable as a struct); round 17's cuts.
 $cxx $flags -I"$src/d3d11" -I"$src/util" -o "$build/test_d3d11_call_stats" "$here/test_d3d11_call_stats.cpp"
+# Spec 05, the build 109 regression: the fault report's lines.
+$cxx $flags -I"$src/d3d11" -o "$build/test_fault_log" "$here/test_fault_log.cpp"
 # Spec 05 item 96: the display-settings call lines, their limit, nesting and DXMT's own calls.
 $cxx $flags -pthread $native_flags -I"$src/dxgi" -I"$src/d3d11" -I"$src/util" -o "$build/test_display_log" \
   "$here/test_display_log.cpp"
@@ -235,6 +237,7 @@ sh "$here/check-ios-sources-mach-ports.sh" "$src/winemetal/unix" || status=1
 "$build/test_d3d11_call_stats" || status=1
 "$build/test_d3d11_device_log" || status=1
 "$build/test_display_log" || status=1
+"$build/test_fault_log" || status=1
 "$build/test_d3d11_call_list" || status=1
 sh "$here/check-d3d11-call-sites.sh" "$src/d3d11" || status=1
 "$build/test_d3d11_cuts" || status=1

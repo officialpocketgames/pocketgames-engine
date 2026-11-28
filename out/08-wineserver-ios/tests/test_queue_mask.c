@@ -171,8 +171,29 @@ static void test_rawinput_sink_shapes(void)
     if (count != 0 || size != 0) { fprintf( stderr, "device change shape\n" ); failures++; }
 }
 
+/* spec 08 item 14: a request without a queue is logged once per kind, every kind separately */
+static void test_no_queue_logged_once_per_kind(void)
+{
+    unsigned int logged = 0, kind, i;
+
+    for (kind = 0; kind < IOS_NOQ_COUNT; kind++)
+    {
+        CHECK( ios_no_queue_first( &logged, kind ) );
+        for (i = 0; i < 5; i++) CHECK( !ios_no_queue_first( &logged, kind ) );
+    }
+    CHECK( logged == (1u << IOS_NOQ_COUNT) - 1 );
+    CHECK( !ios_no_queue_first( &logged, IOS_NOQ_COUNT ) );
+    CHECK( !ios_no_queue_first( &logged, 31 ) );
+
+    /* the kinds are independent: get_key_state's line doesn't use up set_key_state's */
+    logged = 0;
+    CHECK( ios_no_queue_first( &logged, IOS_NOQ_GET_KEY_STATE ) );
+    CHECK( ios_no_queue_first( &logged, IOS_NOQ_SET_KEY_STATE ) );
+}
+
 int main(void)
 {
+    test_no_queue_logged_once_per_kind();
     test_rawinput_sink_shapes();
     test_upstream_rules_show_the_hang();
     test_ios_rules_store_the_masks();

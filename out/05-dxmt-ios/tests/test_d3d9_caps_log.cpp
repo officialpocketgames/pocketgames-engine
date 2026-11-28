@@ -12,6 +12,7 @@
 
 #include "test_common.hpp"
 
+#include "d3d9_adapter_identity.hpp" // clarification 14: its depth-format numbers
 #include "d3d9_caps_log.hpp"
 
 #include <d3d9.h>
@@ -257,11 +258,22 @@ TestCapsLines() {
   caps.StretchRectFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MAGFLINEAR;
   caps.MaxVertexShader30InstructionSlots = 32768;
   caps.MaxPixelShader30InstructionSlots = 32768;
+  /* clarification 14 */
+  caps.PrimitiveMiscCaps = D3DPMISCCAPS_MASKZ | D3DPMISCCAPS_CULLNONE | D3DPMISCCAPS_SEPARATEALPHABLEND;
+  caps.DevCaps2 = D3DDEVCAPS2_STREAMOFFSET | D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES;
+  caps.TextureFilterCaps = D3DPTFILTERCAPS_MINFLINEAR | D3DPTFILTERCAPS_MIPFLINEAR | D3DPTFILTERCAPS_MAGFANISOTROPIC;
+  caps.VertexTextureFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MAGFPOINT;
 
   const std::vector<std::string> lines = CapsLines(CapsOf(caps));
-  CHECK_EQ(lines.size(), 5);
-  if (lines.size() != 5)
+  CHECK_EQ(lines.size(), 7);
+  if (lines.size() != 7)
     return;
+  CHECK_STR(lines[5], "[d3d9] caps: PrimitiveMiscCaps 0x00020012 (MASKZ|CULLNONE|SEPARATEALPHABLEND); DevCaps2 "
+                      "0x00000011 (STREAMOFFSET|CAN_STRETCHRECT_FROM_TEXTURES)");
+  CHECK_STR(lines[6], "[d3d9] caps: TextureFilterCaps 0x04020200 (MINFLINEAR|MIPFLINEAR|MAGFANISOTROPIC); "
+                      "VertexTextureFilterCaps 0x01000100 (MINFPOINT|MAGFPOINT)");
+  CHECK_STR(TextureMemLine(1024ull << 20), "[d3d9] caps: GetAvailableTextureMem 1024 MB (1073741824 bytes), the "
+                                           "first answer");
   CHECK_STR(lines[0], "[d3d9] caps at the first GetDeviceCaps (adapter 0, HAL): vs_3_0, ps_3_0, MaxVertexShaderConst "
                       "256, NumSimultaneousRTs 4, MaxTexture 8192x4096, MaxVertexShader30InstructionSlots 32768, "
                       "MaxPixelShader30InstructionSlots 32768");
@@ -281,8 +293,8 @@ TestCapsLines() {
   caps.AdapterOrdinal = 1;
   caps.DeviceType = D3DDEVTYPE_REF;
   const std::vector<std::string> lines2 = CapsLines(CapsOf(caps));
-  CHECK(lines2.size() == 5 && lines2[0].find("(adapter 1, REF): vs_2_0, ps_2_0,") != std::string::npos);
-  CHECK(lines2.size() == 5 && lines2[1].find("VS20Caps none,") != std::string::npos &&
+  CHECK(lines2.size() == 7 && lines2[0].find("(adapter 1, REF): vs_2_0, ps_2_0,") != std::string::npos);
+  CHECK(lines2.size() == 7 && lines2[1].find("VS20Caps none,") != std::string::npos &&
         lines2[1].find("PS20Caps none,") != std::string::npos);
 }
 
@@ -328,6 +340,138 @@ TestShaderCounts() {
   CHECK(line.rfind("[d3d9] shaders created: ps_1_30 1, ps_1_29 1,", 0) == 0);
 }
 
+/* Clarification 14: the new bit tables, D3D_OK by name, the multisample answers by format, every
+   CheckDeviceFormat answer once */
+void
+TestClarification14() {
+  const Expect misc[] = {
+      {D3DPMISCCAPS_MASKZ, "MASKZ"},
+      {D3DPMISCCAPS_LINEPATTERNREP, "LINEPATTERNREP"},
+      {D3DPMISCCAPS_CULLNONE, "CULLNONE"},
+      {D3DPMISCCAPS_CULLCW, "CULLCW"},
+      {D3DPMISCCAPS_CULLCCW, "CULLCCW"},
+      {D3DPMISCCAPS_COLORWRITEENABLE, "COLORWRITEENABLE"},
+      {D3DPMISCCAPS_CLIPPLANESCALEDPOINTS, "CLIPPLANESCALEDPOINTS"},
+      {D3DPMISCCAPS_CLIPTLVERTS, "CLIPTLVERTS"},
+      {D3DPMISCCAPS_TSSARGTEMP, "TSSARGTEMP"},
+      {D3DPMISCCAPS_BLENDOP, "BLENDOP"},
+      {D3DPMISCCAPS_NULLREFERENCE, "NULLREFERENCE"},
+      {D3DPMISCCAPS_INDEPENDENTWRITEMASKS, "INDEPENDENTWRITEMASKS"},
+      {D3DPMISCCAPS_PERSTAGECONSTANT, "PERSTAGECONSTANT"},
+      {D3DPMISCCAPS_FOGANDSPECULARALPHA, "FOGANDSPECULARALPHA"},
+      {D3DPMISCCAPS_SEPARATEALPHABLEND, "SEPARATEALPHABLEND"},
+      {D3DPMISCCAPS_MRTINDEPENDENTBITDEPTHS, "MRTINDEPENDENTBITDEPTHS"},
+      {D3DPMISCCAPS_MRTPOSTPIXELSHADERBLENDING, "MRTPOSTPIXELSHADERBLENDING"},
+      {D3DPMISCCAPS_FOGVERTEXCLAMPED, "FOGVERTEXCLAMPED"},
+      {D3DPMISCCAPS_POSTBLENDSRGBCONVERT, "POSTBLENDSRGBCONVERT"},
+  };
+  CheckTable(kMiscCapsNames, misc);
+  const Expect devcaps2[] = {
+      {D3DDEVCAPS2_STREAMOFFSET, "STREAMOFFSET"},
+      {D3DDEVCAPS2_DMAPNPATCH, "DMAPNPATCH"},
+      {D3DDEVCAPS2_ADAPTIVETESSRTPATCH, "ADAPTIVETESSRTPATCH"},
+      {D3DDEVCAPS2_ADAPTIVETESSNPATCH, "ADAPTIVETESSNPATCH"},
+      {D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES, "CAN_STRETCHRECT_FROM_TEXTURES"},
+      {D3DDEVCAPS2_PRESAMPLEDDMAPNPATCH, "PRESAMPLEDDMAPNPATCH"},
+      {D3DDEVCAPS2_VERTEXELEMENTSCANSHARESTREAMOFFSET, "VERTEXELEMENTSCANSHARESTREAMOFFSET"},
+  };
+  CheckTable(kDevCaps2Names, devcaps2);
+  CHECK_STR(AnswerName(D3D_OK), "D3D_OK");
+  /* the identity's depth-format numbers (d3d9_adapter_identity.hpp) against d3d9types.h */
+  CHECK_EQ(dxmt::d9adapter::kFormatINTZ, uint32_t(MAKEFOURCC('I', 'N', 'T', 'Z')));
+  CHECK_EQ(dxmt::d9adapter::kFormatRAWZ, uint32_t(MAKEFOURCC('R', 'A', 'W', 'Z')));
+  CHECK_EQ(dxmt::d9adapter::kFormatDF16, uint32_t(MAKEFOURCC('D', 'F', '1', '6')));
+  CHECK_EQ(dxmt::d9adapter::kFormatDF24, uint32_t(MAKEFOURCC('D', 'F', '2', '4')));
+  CHECK_EQ(dxmt::d9adapter::kFormatD15S1, uint32_t(D3DFMT_D15S1));
+  CHECK_EQ(dxmt::d9adapter::kFormatD24X4S4, uint32_t(D3DFMT_D24X4S4));
+
+  /* the sample sets */
+  CHECK_STR(SampleSetText(0), "");
+  CHECK_STR(SampleSetText(1u | 2u), "none, nonmaskable");
+  CHECK_STR(SampleSetText(1u | 2u | (1u << 2) | (1u << 4) | (1u << 8)), "none, nonmaskable, 2, 4, 8 samples");
+  uint32_t refused = 0;
+  for (unsigned n : {3u, 5u, 6u, 7u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u})
+    refused |= 1u << n;
+  CHECK_STR(SampleSetText(refused), "3, 5-7, 9-16 samples");
+  CHECK_STR(SampleSetText((1u << 2) | (1u << 3)), "2, 3 samples");
+
+  /* the collapsed line: the game's 0-16 probes of one format, windowed and fullscreen alike */
+  MultiSampleLog samples;
+  const uint64_t t0 = 3 * kSecond;
+  for (int pass = 0; pass < 50; pass++) // the same probes, again and again (922 a second)
+    for (uint32_t n = 0; n <= 16; n++) {
+      const bool ok = n == 0 || n == 1 || n == 2 || n == 4 || n == 8;
+      samples.take(D3DFMT_X8R8G8B8, n, ok ? D3D_OK : D3DERR_NOTAVAILABLE, t0 + uint64_t(pass) * 1000);
+    }
+  CHECK_EQ(samples.dueNs(), t0 + kSettleNs);
+  CHECK(samples.lines(t0 + kSettleNs / 2).empty()); // not settled yet
+  std::vector<std::string> out = samples.lines(t0 + kSettleNs);
+  CHECK_EQ(out.size(), 1);
+  if (out.size() == 1)
+    CHECK_STR(out[0], "[d3d9] IDirect3D9::CheckDeviceMultiSampleType format X8R8G8B8: D3D_OK for none, nonmaskable, "
+                      "2, 4, 8 samples; D3DERR_NOTAVAILABLE for 3, 5-7, 9-16 samples");
+  CHECK_EQ(samples.dueNs(), 0);
+  samples.take(D3DFMT_X8R8G8B8, 4, D3D_OK, t0 + 5 * kSecond); // nothing new: no line
+  CHECK_EQ(samples.dueNs(), 0);
+  /* another format, and a type past 16 */
+  samples.take(D3DFMT_D24S8, 2, D3D_OK, t0 + 6 * kSecond);
+  samples.take(D3DFMT_D24S8, 17, D3DERR_INVALIDCALL, t0 + 6 * kSecond);
+  out = samples.lines(t0 + 7 * kSecond);
+  CHECK_EQ(out.size(), 1);
+  if (out.size() == 1)
+    CHECK_STR(out[0], "[d3d9] IDirect3D9::CheckDeviceMultiSampleType format D24S8: D3D_OK for 2 samples; "
+                      "D3DERR_INVALIDCALL for some (a type past 16 or a bad format)");
+  /* a set that grows later is written again, whole */
+  samples.take(D3DFMT_D24S8, 4, D3D_OK, t0 + 8 * kSecond);
+  out = samples.lines(t0 + 9 * kSecond);
+  CHECK(out.size() == 1 && out[0].find("D3D_OK for 2, 4 samples;") != std::string::npos);
+  /* the formats past kMultiSampleFormats aren't kept */
+  MultiSampleLog many;
+  for (uint32_t f = 1; f <= kMultiSampleFormats + 5; f++)
+    many.take(f, 2, D3D_OK, kSecond);
+  CHECK_EQ(many.lines(3 * kSecond).size(), kMultiSampleFormats);
+
+  /* every distinct CheckDeviceFormat answer once, OK too */
+  FormatAnswerLog formats;
+  FormatKey intz;
+  intz.device_type = D3DDEVTYPE_HAL;
+  intz.adapter_format = D3DFMT_X8R8G8B8;
+  intz.usage = D3DUSAGE_DEPTHSTENCIL;
+  intz.rtype = D3DRTYPE_TEXTURE;
+  intz.format = MAKEFOURCC('I', 'N', 'T', 'Z');
+  intz.hr = D3D_OK;
+  CHECK(formats.take(intz, kSecond));
+  CHECK(!formats.take(intz, kSecond)); // once
+  CHECK_STR(FormatAnswerLine(intz), "[d3d9] IDirect3D9::CheckDeviceFormat -> D3D_OK; usage 0x00000002 "
+                                    "(DEPTHSTENCIL), texture, format INTZ, adapter format X8R8G8B8");
+  FormatKey df24 = intz;
+  df24.format = MAKEFOURCC('D', 'F', '2', '4');
+  df24.hr = D3DERR_NOTAVAILABLE;
+  CHECK(formats.take(df24, kSecond));
+  FormatKey filter = intz;
+  filter.usage = D3DUSAGE_QUERY_FILTER;
+  filter.format = D3DFMT_A16B16G16R16F;
+  CHECK(formats.take(filter, kSecond));
+  CHECK_STR(FormatAnswerLine(filter), "[d3d9] IDirect3D9::CheckDeviceFormat -> D3D_OK; usage 0x00020000 "
+                                      "(QUERY_FILTER), texture, format A16B16G16R16F, adapter format X8R8G8B8");
+  FormatKey other_answer = filter;
+  other_answer.hr = D3DERR_NOTAVAILABLE; // the same question, another answer: another line
+  CHECK(formats.take(other_answer, kSecond));
+  for (unsigned i = 4; i < kFormatLines; i++) {
+    FormatKey k = intz;
+    k.format = 1000 + i;
+    CHECK(formats.take(k, kSecond));
+  }
+  FormatKey past = intz;
+  past.format = 99999;
+  CHECK(!formats.take(past, 2 * kSecond)); // past the 512: counted
+  CHECK(!formats.take(past, 2 * kSecond)); // once
+  CHECK_EQ(formats.dueNs(), 2 * kSecond + kPeriodNs);
+  CHECK_STR(formats.countLine(2 * kSecond + kPeriodNs),
+            "[d3d9] IDirect3D9::CheckDeviceFormat: 1 more distinct answer past the 512 logged");
+  CHECK_EQ(formats.dueNs(), 0);
+}
+
 } // namespace
 
 int
@@ -337,6 +481,7 @@ main() {
   TestCheckLog();
   TestCapsLines();
   TestShaderCounts();
+  TestClarification14();
   std::printf("test_d3d9_caps_log: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

@@ -24,6 +24,13 @@ status=0
 # device bug of build 9: set_queue_mask without a queue fd (server/ios_queue_pure.h)
 $cc $flags -I"$src" -o "$build/test_queue_mask" "$here/test_queue_mask.c" && "$build/test_queue_mask" || status=1
 
+# item 14 (build 109): no handler uses a NULL queue from get_current_queue()
+awk -f "$here/check_queue_null.awk" "$src/queue.c" || status=1
+
+# item 14: the server thread's signal mask leaves the synchronous signals unblocked
+$cc $flags -pthread -I"$src" -o "$build/test_sigmask" "$here/test_sigmask.c" "$src/ios_sigmask.c" && \
+    "$build/test_sigmask" || status=1
+
 # clarification 13 (build 108): the server-loop watchdog's decisions and frame walk
 $cc $flags -I"$src" -o "$build/test_watchdog" "$here/test_watchdog.c" "$src/ios_watchdog_rules.c" && \
     "$build/test_watchdog" || status=1

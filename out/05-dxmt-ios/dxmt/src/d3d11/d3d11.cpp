@@ -1,6 +1,9 @@
 // Changed for MYIOSDECK (spec 05 B4, B5, clarification 12). Upstream: DXMT a3a6e8f, MIT (see LICENSE).
 // Changed for MYIOSDECK (spec 05 item 95: the device's number, thread, flags and LUID in its line).
+// Changed for MYIOSDECK (spec 05, the build 109 regression: the fault report, installed with the
+// first device, removed at detach).
 #include "d3d11_device_log.hpp" // MYIOSDECK spec 05 item 95
+#include "d3d11_fault_log.hpp"  // MYIOSDECK spec 05, the build 109 regression
 #include "dxmt_names.hpp"
 #include "com/com_object.hpp"
 #include "com/com_pointer.hpp"
@@ -70,6 +73,9 @@ D3D11CoreCreateDevice(IDXGIFactory *pFactory, IDXGIAdapter *pAdapter,
                       UINT Flags, const D3D_FEATURE_LEVEL *pFeatureLevels,
                       UINT FeatureLevels, ID3D11Device **ppDevice) {
   InitReturnPtr(ppDevice);
+#ifdef DXMT_IOS
+  faultlog::Install(); // MYIOSDECK spec 05, the build 109 regression: a fault in DXMT's code, reported
+#endif
 
   Com<IMTLDXGIAdapter> dxgi_adapter;
 
@@ -282,8 +288,12 @@ extern "C" HRESULT __stdcall D3D11On12CreateDevice(
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
   // MYIOSDECK spec 05 clarification 12: the shader cache's last summary
-  if (reason == DLL_PROCESS_DETACH)
+  if (reason == DLL_PROCESS_DETACH) {
     dxmt::ShaderCacheLogAtDetach();
+#ifdef DXMT_IOS
+    dxmt::faultlog::Remove(); // MYIOSDECK: no handler is left pointing into an unloaded image
+#endif
+  }
   if (reason != DLL_PROCESS_ATTACH)
     return TRUE;
 

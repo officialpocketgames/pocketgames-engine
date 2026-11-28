@@ -823,6 +823,21 @@ static inline struct msg_queue *get_current_queue(void)
     return queue;
 }
 
+#ifdef WINE_IOS
+/* spec 08 item 14: a request that needs the caller's queue when none can be made (the thread
+ * has no desktop yet): STATUS_INVALID_PARAMETER, and one log line per kind of request */
+static void ios_no_queue( unsigned int kind, const char *request )
+{
+    static unsigned int logged;
+
+    if (ios_no_queue_first( &logged, kind ))
+        fprintf( stderr, "wineserver: %04x: %s without a message queue (status %08x, no desktop?): "
+                 "STATUS_INVALID_PARAMETER (logged once per request)\n",
+                 current->id, request, get_error() );
+    set_error( STATUS_INVALID_PARAMETER );
+}
+#endif
+
 /* get a (pseudo-)unique id to tag hardware messages */
 static inline unsigned int get_unique_id(void)
 {
@@ -3151,6 +3166,13 @@ DECL_HANDLER(set_queue_fd)
     struct file *file;
     int unix_fd;
 
+#ifdef WINE_IOS
+    if (!queue)  /* item 14 */
+    {
+        ios_no_queue( IOS_NOQ_SET_QUEUE_FD, "set_queue_fd" );
+        return;
+    }
+#endif
     if (queue->fd)  /* fd can only be set once */
     {
         set_error( STATUS_ACCESS_DENIED );
@@ -3252,6 +3274,15 @@ DECL_HANDLER(send_message)
     struct msg_queue *recv_queue = NULL;
     struct thread *thread = NULL;
 
+#ifdef WINE_IOS
+    /* item 14: a callback message's result goes to the sender's queue, which must exist
+     * (alloc_message_result); other kinds work without one, as upstream */
+    if (!send_queue && req->type == MSG_CALLBACK)
+    {
+        ios_no_queue( IOS_NOQ_SEND_MESSAGE, "send_message (callback)" );
+        return;
+    }
+#endif
     if (!(thread = get_thread_from_id( req->id ))) return;
 
     if (!(recv_queue = thread->queue))
@@ -3333,6 +3364,14 @@ DECL_HANDLER(send_hardware_message)
     desktop_shm_t *desktop_shm;
     int wait = 0;
 
+#ifdef WINE_IOS
+    /* item 14: injected input is checked against the sender's queue's desktop */
+    if (origin == IMO_INJECTED && !sender)
+    {
+        ios_no_queue( IOS_NOQ_SEND_HARDWARE_MESSAGE, "send_hardware_message (injected)" );
+        return;
+    }
+#endif
     if (!(desktop = get_hardware_input_desktop( req->win ))) return;
     if ((origin == IMO_INJECTED && desktop != current->queue->input->desktop) ||
         !set_input_desktop( desktop->winstation, desktop ))
@@ -3597,6 +3636,13 @@ DECL_HANDLER(set_win_timer)
     else
     {
         queue = get_current_queue();
+#ifdef WINE_IOS
+        if (!queue)  /* item 14 */
+        {
+            ios_no_queue( IOS_NOQ_SET_WIN_TIMER, "set_win_timer (thread timer)" );
+            return;
+        }
+#endif
         /* look for a timer with this id */
         if (id && (timer = find_timer( queue, 0, req->msg, id )))
         {
@@ -3862,8 +3908,18 @@ DECL_HANDLER(get_key_state)
     else
     {
         struct msg_queue *queue = get_current_queue();
-        input_shm_t *input_shm = queue->input->shared;
-        unsigned char *keystate = (void *)input_shm->keystate;
+        input_shm_t *input_shm;
+        unsigned char *keystate;
+
+#ifdef WINE_IOS
+        if (!queue)  /* item 14: build 109's server spun here on a NULL queue */
+        {
+            ios_no_queue( IOS_NOQ_GET_KEY_STATE, "get_key_state" );
+            return;
+        }
+#endif
+        input_shm = queue->input->shared;
+        keystate = (void *)input_shm->keystate;
         sync_input_keystate( queue->input );
         reply->state = keystate[req->key & 0xff];
     }
@@ -3874,9 +3930,19 @@ DECL_HANDLER(get_key_state)
 DECL_HANDLER(set_key_state)
 {
     struct msg_queue *queue = get_current_queue();
-    struct desktop *desktop = queue->input->desktop;
+    struct desktop *desktop;
     data_size_t size = min( 256, get_req_data_size() );
-    input_shm_t *input_shm = queue->input->shared;
+    input_shm_t *input_shm;
+
+#ifdef WINE_IOS
+    if (!queue)  /* item 14 */
+    {
+        ios_no_queue( IOS_NOQ_SET_KEY_STATE, "set_key_state" );
+        return;
+    }
+#endif
+    desktop = queue->input->desktop;
+    input_shm = queue->input->shared;
 
     SHARED_WRITE_BEGIN( input_shm, input_shm_t )
     {

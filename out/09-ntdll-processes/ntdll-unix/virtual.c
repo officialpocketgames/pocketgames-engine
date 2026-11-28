@@ -4117,6 +4117,24 @@ void ios_vm_memory_figures( struct ios_mem_figures *f )
     ios_mem_figures( memsize > 0 ? (UINT64)memsize : 0, app_avail, page_size, f );
 }
 
+/***********************************************************************
+ *           ios_vm_image_base
+ *
+ * MYIOSDECK (spec 09 item 14): the base of the image view holding the host address addr (a PE
+ * image, mapped from a file or a dylib), or NULL; for naming a guest pc as module+offset.
+ */
+void *ios_vm_image_base( const void *addr )
+{
+    struct file_view *view;
+    sigset_t sigset;
+    void *base = NULL;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if ((view = find_view( addr, 0 )) && (view->protect & SEC_IMAGE)) base = view->base;
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return base;
+}
+
 /* round 6 (8): once per process, when it starts running (server.c) */
 void ios_vm_log_memory( BOOL wow64 )
 {

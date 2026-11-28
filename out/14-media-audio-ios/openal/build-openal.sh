@@ -109,7 +109,13 @@ cmake -S "$SRC" -B "$BLD" -G "Unix Makefiles" \
   -DALSOFT_INSTALL_CONFIG=OFF -DALSOFT_INSTALL_HRTF_DATA=OFF -DALSOFT_INSTALL_AMBDEC_PRESETS=OFF \
   -DALSOFT_INSTALL_EXAMPLES=OFF -DALSOFT_INSTALL_UTILS=OFF \
   -DALSOFT_REQUIRE_COREAUDIO=ON $OFF \
+  -DALSOFT_EAX=ON \
   > "$WORKDIR/configure.log" 2>&1 || { tail -40 "$WORKDIR/configure.log" >&2; exit 1; }
+# spec 14 round 6 item 10: EAX 2.0-5.0 as in OpenAL Soft's Windows builds (EAXSet/EAXGet and
+# the "EAX*" extensions; LGPL code of OpenAL Soft itself). ALSOFT_EAX must be an option this
+# version knows (a typed cache entry, not one CMake merely stored), and on.
+grep -q '^ALSOFT_EAX:BOOL=ON$' "$BLD/CMakeCache.txt" ||
+  { echo "ALSOFT_EAX is not an enabled option of this OpenAL Soft:" >&2; grep ALSOFT_EAX "$BLD/CMakeCache.txt" >&2; exit 1; }
 cmake --build "$BLD" -j "$JOBS" > "$WORKDIR/build.log" 2>&1 || { tail -40 "$WORKDIR/build.log" >&2; exit 1; }
 cmake --install "$BLD" > "$WORKDIR/install.log" 2>&1 || { tail -20 "$WORKDIR/install.log" >&2; exit 1; }
 

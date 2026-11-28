@@ -61,6 +61,8 @@ struct w32ios_proc
     BOOL             foreground_fix_done;
     /* item 15: its first NtUserGetForegroundWindow answer of 0 was logged */
     LONG             foreground_none_logged;
+    /* item 16: connected to a window station and desktop at user32 init (class_ios.inc) */
+    LONG             desktop_connected;
     /* class.c */
     struct list      pp_class_list;
     /* dce.c */

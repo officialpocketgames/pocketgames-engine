@@ -175,7 +175,12 @@
     OA(alSourcei64vSOFT,       OA_CTX, 0x04) \
     OA(alGetSourcei64SOFT,     OA_CTX, 0x04) \
     OA(alGetSource3i64SOFT,    OA_CTX, 0x1c) \
-    OA(alGetSourcei64vSOFT,    OA_CTX, 0x04)
+    OA(alGetSourcei64vSOFT,    OA_CTX, 0x04) \
+    /* EAX 2.0-5.0 (spec 14 round 6 item 10: OpenAL Soft built with ALSOFT_EAX) */ \
+    OA(EAXSet,                 OA_CTX, 0x09) \
+    OA(EAXGet,                 OA_CTX, 0x09) \
+    OA(EAXSetBufferMode,       OA_CTX, 0x02) \
+    OA(EAXGetBufferMode,       OA_CTX, 0x02)
 
 enum openal32_func
 {

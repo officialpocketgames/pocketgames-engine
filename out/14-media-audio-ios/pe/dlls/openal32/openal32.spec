@@ -150,3 +150,7 @@
 @ cdecl alGetSourcei64SOFT(long long ptr)
 @ cdecl alGetSource3i64SOFT(long long ptr ptr ptr)
 @ cdecl alGetSourcei64vSOFT(long long ptr)
+@ cdecl EAXSet(ptr long long ptr long)
+@ cdecl EAXGet(ptr long long ptr long)
+@ cdecl EAXSetBufferMode(long ptr long)
+@ cdecl EAXGetBufferMode(long ptr)

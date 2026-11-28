@@ -952,14 +952,16 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
      * for stall diagnostics) */
     ret = NtWaitForAlertByThreadId( addr, timeout );
 
-    /* We may have already been removed by a call to RtlWakeAddressSingle() or RtlWakeAddressAll(). */
+    /* We may have already been removed by a call to RtlWakeAddressSingle() or RtlWakeAddressAll().
+     * MYIOSDECK (spec 16 N1): always under the bucket lock. The wakers clear addr before they
+     * unlink the entry and read its tid, all under the lock; a waiter that saw addr == NULL
+     * without the lock could return and reuse this stack frame while a waker still touched it
+     * (a stale tid, a garbage next pointer in the bucket). Taking the lock here means the waker
+     * that cleared addr has finished with the entry before the frame goes. */
+    spin_lock( &queue->lock );
     if (entry.addr)
-    {
-        spin_lock( &queue->lock );
-        if (entry.addr)
-            list_remove( &entry.entry );
-        spin_unlock( &queue->lock );
-    }
+        list_remove( &entry.entry );
+    spin_unlock( &queue->lock );
 
     TRACE("returning %#lx\n", ret);
 

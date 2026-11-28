@@ -65,4 +65,15 @@ void ios_leftover_count( struct ios_leftover_counts *c, enum ios_leftover_action
  * free it) and leaves its own (keep_self) or nothing. slot is that process's own static. */
 void *ios_prev_teb_exchange( void **slot, void *self_teb, int keep_self );
 
+/* ---------- spec 09 item 14: the app hears the end even when its launch thread is stuck ----------
+ * Who calls wine_launched_process_did_exit for an ended program: IOS_END_REPORT_SESSION (the
+ * session thread itself, through session_return, as before), IOS_END_REPORT_ENDING (the last
+ * thread to leave, because the session thread was suspended for good among the leftovers), or
+ * IOS_END_REPORT_NONE (the caller isn't the session thread and it isn't lost: the session thread
+ * reports when it returns). *reported keeps it to one report per program. */
+#define IOS_END_REPORT_NONE    0
+#define IOS_END_REPORT_SESSION 1
+#define IOS_END_REPORT_ENDING  2
+int ios_end_report( int caller_is_session, int session_lost, int *reported );
+
 #endif /* MYIOSDECK_IOS_SESSION_PURE_H */

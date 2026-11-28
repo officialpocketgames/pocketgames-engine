@@ -133,6 +133,11 @@ CheckedShader(Body &&body, unsigned method, bool pixel, NullOut &&null_out, Vers
 namespace dxmt::d9fail {
 /* Clarification 11: write the line for a non-OK answer, if it is to be written. */
 void NoteCheckAnswer(const char *name, int32_t hr, const std::string &args);
+/* Clarification 14: every CheckDeviceFormat answer (each distinct one once, OK too) and every
+   CheckDeviceMultiSampleType answer (one line per format); see d3d9_caps_log.hpp */
+void NoteFormatAnswer(uint32_t adapter, uint32_t device_type, uint32_t adapter_format, uint32_t usage,
+                      uint32_t rtype, uint32_t format, int32_t hr);
+void NoteMultiSampleAnswer(uint32_t format, uint32_t type, int32_t hr);
 
 template <typename Body, typename Args>
 inline auto

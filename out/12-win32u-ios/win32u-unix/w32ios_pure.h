@@ -80,6 +80,10 @@ int w32ios_first_show_due( int enabled, int qualifies, int foreground_none );
  * "click" (mouse) or "activated" (a window shown or activated without SWP_NOACTIVATE). */
 const char *w32ios_foreground_reason_name( const char *set, int mouse, int internal );
 
+/* Item 16: at user32 init, whether to connect the process to its window station and desktop
+ * (winstation_init): the calling thread has no desktop and the process hasn't been connected. */
+int w32ios_desktop_connect_due( int has_desktop, int connected );
+
 /* B1: the allocation ceiling of a thread. A WoW64 thread gets the guest ceiling OR 0x7fffffff;
  * every other thread 0. */
 uint64_t w32ios_ceiling( int wow64, uint64_t highest_user_address );

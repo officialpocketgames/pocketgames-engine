@@ -9,8 +9,8 @@
 # it exercises the bug. A15 (half for Shader Model 4 and later), A16 (SV_ClipDistance and
 # SV_CullDistance), A17 (legacy texture intrinsics, constant offsets and sizes, a field named
 # pixel), A19 (Shader Model 1-3 constant tables), A20 (shifts in #if, ?: on structs), A22 (b and
-# i registers), A24 (written globals, uniforms with a semantic) and A25 (SampleCmp offsets) add
-# their checks below.
+# i registers), A24 (written globals, uniforms with a semantic), A25 (SampleCmp offsets) and A27
+# ("defined" in a #define body) add their checks below.
 #   test-vkd3d-hlsl.sh [build-dir]
 # VKD3D_RELEASE is the unpacked vkd3d 1.19 release (dl.winehq.org/vkd3d/source/vkd3d-1.19.tar.xz,
 # SHA-256 034613605baab8ba84674f8d272cf22b5e86bc6bc03fc5728ef9bce07308baa6): its include/ holds
@@ -372,6 +372,33 @@ fi
 if "$upstream" -p ps_4_0 "$cases/samplecmp-offset-ps40.hlsl" > /dev/null 2> "$build/samplecmp-offset-ps40.upstream.err" ||
         ! grep -q 'E5018: Offset must resolve to integer literal in the range -8 to 7\.' "$build/samplecmp-offset-ps40.upstream.err"; then
     fail "samplecmp-offset-ps40.hlsl: Wine's unchanged vkd3d didn't fail with E5018 (the test no longer shows the bug)"
+fi
+
+# A27: "defined" in a #define body no longer leaves the next #if's first identifier unexpanded.
+# The construct as met: passed macros (one with several \-newline in its value, D3D_SHADER_MACRO
+# style through hlslc -D), a nested guarded include, an object-like NEED, and a #define with
+# "defined(" just before "#if NEED " (trailing space): the member is there, so it compiles
+long='\tfloat4\ta;\\\n\tfloat4\tb;\\\n\tfloat4\tc;'   # no spaces: code() splits its flags on them
+a27_macros="-D A=1 -D B=1 -D B_PLANE=0 -D C=2 -D E=0 -D LONG=$long -D DRV=1"
+code ps_4_0 "$a27_macros" pp-defined-in-define.hlsl '^mov o0\.xyzw, v0\.xyzw$'
+# shellcheck disable=SC2086
+if "$upstream" $a27_macros -p ps_4_0 "$cases/pp-defined-in-define.hlsl" > /dev/null 2> "$build/pp-defined-in-define.upstream.err" ||
+        ! grep -q 'E5005: Field "pixel" is not defined' "$build/pp-defined-in-define.upstream.err"; then
+    fail "pp-defined-in-define.hlsl: Wine's unchanged vkd3d didn't fail with E5005 (the test no longer shows the bug)"
+fi
+# the variants, preprocessed only: each branch that must be taken left its marker
+pp_out="$build/pp-need-variants.pp"
+"$fixed" -E "$cases/pp-need-variants.hlsl" > "$pp_out" 2> "$build/pp-need-variants.pp.err" ||
+    fail "pp-need-variants.hlsl: $(head -3 "$build/pp-need-variants.pp.err" | tr '\n' ' ')"
+for m in a_taken f_function_like e_taken after_define_taken x_defined_taken y_undefined_else elif_taken; do
+    grep -q "int $m ;" "$pp_out" || fail "pp-need-variants.hlsl: the branch with $m wasn't taken"
+done
+for m in y_wrong wrong1; do
+    if grep -q "int $m ;" "$pp_out"; then fail "pp-need-variants.hlsl: the branch with $m was taken"; fi
+done
+"$upstream" -E "$cases/pp-need-variants.hlsl" > "$build/pp-need-variants.upstream.pp" 2>&1 || true
+if grep -q "int after_define_taken ;" "$build/pp-need-variants.upstream.pp"; then
+    fail "pp-need-variants.hlsl: Wine's unchanged vkd3d took the branch after the defines (the test no longer shows the bug)"
 fi
 
 # vkd3d can't compile this for ps_1_1, which is why d3dcompiler compiles ps_1_x as ps_2_0 with flag 0x1000

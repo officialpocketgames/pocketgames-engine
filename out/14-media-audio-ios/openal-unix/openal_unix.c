@@ -52,6 +52,7 @@ struct oa_handle
     uint32_t device;       /* a context's device id */
     int game_paused;       /* a device the program paused itself */
     int pending_error;     /* round 6 item 9: an ALC error the call log read, kept for the program */
+    uint64_t al_at_open;   /* round 6 item 10: the al* call count when the device opened */
 };
 
 struct oa_proc
@@ -369,6 +370,9 @@ static pthread_mutex_t query_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct { uint32_t func; char name[56]; } queries[OA_QUERY_MAX];
 static unsigned int query_count;
 static volatile uint64_t al_calls, play_calls, period_start;
+static volatile uint64_t al_total;           /* every al* call (round 6 item 10) */
+static uint64_t closed_al_calls;             /* the closing device's count, for its line (lock held) */
+static volatile int32_t gen_lines;
 static __thread uint32_t tls_last_al = OAF_COUNT;   /* the thread's last al* call before alGetError */
 
 /* where a device's (or the NULL device's) pending error lives; NULL for an unknown handle */
@@ -418,8 +422,9 @@ static void log_lifecycle( uint32_t func, const uint64_t *a, uint64_t ret )
                  (unsigned int)take_alc_error( (uint32_t)ret ) );
         break;
     case OAF_alcCloseDevice:
-        iom_log( LOG_PREFIX, "alcCloseDevice(%#x) -> %u, error %#x", (unsigned int)a[0], (unsigned int)ret,
-                 ret ? 0u : (unsigned int)take_alc_error( (uint32_t)a[0] ) );
+        iom_log( LOG_PREFIX, "alcCloseDevice(%#x) -> %u, error %#x, %llu al calls since it opened", (unsigned int)a[0],
+                 (unsigned int)ret, ret ? 0u : (unsigned int)take_alc_error( (uint32_t)a[0] ),
+                 (unsigned long long)closed_al_calls );
         break;
     case OAF_alcCreateContext:
         attrs[0] = 0;
@@ -481,6 +486,88 @@ static void log_al_error( ALenum e )
              tls_last_al < OAF_COUNT ? oa_info[tls_last_al].name : "no al call" );
 }
 
+/* ---------------------------------------------------------------- round 6 item 10 */
+
+#define OA_GEN_LINES 32
+
+/* the first 32 alGenSources/alGenBuffers calls: the count and the names they got */
+static void log_gen( uint32_t func, ALsizei n, const ALuint *ids )
+{
+    char list[120];
+    size_t len = 0;
+    ALsizei i;
+
+    if (__atomic_fetch_add( &gen_lines, 1, __ATOMIC_RELAXED ) >= OA_GEN_LINES) return;
+    list[0] = 0;
+    for (i = 0; ids && i < n && i < 8; i++)
+        len += (size_t)snprintf( list + len, sizeof(list) - len, "%s%u", i ? " " : "", ids[i] );
+    if (n > 8) snprintf( list + len, sizeof(list) - len, " ..." );
+    iom_log( LOG_PREFIX, "%s(%d) -> %s", oa_info[func].name, (int)n, n > 0 && ids ? list : "nothing" );
+}
+
+static const char *alc_param_name( ALCenum p, char *buf, size_t size )
+{
+    switch (p)
+    {
+    case 0x1000: return "ALC_MAJOR_VERSION";
+    case 0x1001: return "ALC_MINOR_VERSION";
+    case 0x1002: return "ALC_ATTRIBUTES_SIZE";
+    case 0x1003: return "ALC_ALL_ATTRIBUTES";
+    case 0x1004: return "ALC_DEFAULT_DEVICE_SPECIFIER";
+    case 0x1005: return "ALC_DEVICE_SPECIFIER";
+    case 0x1006: return "ALC_EXTENSIONS";
+    case 0x1007: return "ALC_FREQUENCY";
+    case 0x1008: return "ALC_REFRESH";
+    case 0x1009: return "ALC_SYNC";
+    case 0x1010: return "ALC_MONO_SOURCES";
+    case 0x1011: return "ALC_STEREO_SOURCES";
+    case 0x1012: return "ALC_DEFAULT_ALL_DEVICES_SPECIFIER";
+    case 0x1013: return "ALC_ALL_DEVICES_SPECIFIER";
+    case 0x0310: return "ALC_CAPTURE_DEVICE_SPECIFIER";
+    case 0x0311: return "ALC_CAPTURE_DEFAULT_DEVICE_SPECIFIER";
+    case 0x0312: return "ALC_CAPTURE_SAMPLES";
+    case 0x20001: return "ALC_EFX_MAJOR_VERSION";
+    case 0x20002: return "ALC_EFX_MINOR_VERSION";
+    case 0x20003: return "ALC_MAX_AUXILIARY_SENDS";
+    }
+    snprintf( buf, size, "%#x", (unsigned int)p );
+    return buf;
+}
+
+/* alcGetString's answer, once per parameter (with or without a device), when it was copied */
+static void log_alc_string( const uint64_t *a, uint64_t need )
+{
+    const char *s = A_P(2);
+    char key[64], name[16], answer[160];
+    size_t i, len = 0;
+
+    if (!s || !need || a[3] < need) return;   /* the size step, or a buffer too small */
+    snprintf( key, sizeof(key), "%s%s", alc_param_name( A_I(1), name, sizeof(name) ), a[0] ? "" : ", no device" );
+    answer[len++] = '"';
+    for (i = 0; i + 1 < need && len < sizeof(answer) - 6; i++)   /* a list's NULs as " | " */
+    {
+        if (s[i]) answer[len++] = s[i];
+        else if (s[i + 1]) len += (size_t)snprintf( answer + len, sizeof(answer) - len, "\" | \"" );
+    }
+    snprintf( answer + len, sizeof(answer) - len, "%s\"", i + 1 < need ? "..." : "" );
+    log_query( OAF_alcGetString, key, answer );
+}
+
+/* alcGetIntegerv's answer, once per parameter */
+static void log_alc_integer( const uint64_t *a )
+{
+    const ALCint *v = A_P(3);
+    ALCsizei n = A_I(2), i;
+    char name[16], answer[120];
+    size_t len = 0;
+
+    if (!v || n <= 0) return;
+    for (i = 0; i < n && i < 12 && len < sizeof(answer) - 16; i++)
+        len += (size_t)snprintf( answer + len, sizeof(answer) - len, "%s%d", i ? " " : "", (int)v[i] );
+    if (n > 12) snprintf( answer + len, sizeof(answer) - len, " ..." );
+    log_query( OAF_alcGetIntegerv, alc_param_name( A_I(1), name, sizeof(name) ), answer );
+}
+
 /* the al* calls and alSourcePlay(v) of the last 10 s, while there are any */
 static void count_al_call( uint32_t func )
 {
@@ -488,6 +575,7 @@ static void count_al_call( uint32_t func )
 
     if (func != OAF_alGetError) tls_last_al = func;
     __atomic_add_fetch( &al_calls, 1, __ATOMIC_RELAXED );
+    __atomic_add_fetch( &al_total, 1, __ATOMIC_RELAXED );
     if (func == OAF_alSourcePlay || func == OAF_alSourcePlayv) __atomic_add_fetch( &play_calls, 1, __ATOMIC_RELAXED );
     if (!start)
     {
@@ -523,9 +611,11 @@ static uint64_t alc_call( uint32_t func, const uint64_t *a, const void *peb )
         }
         if (app_inactive) api->alcDevicePauseSOFT( dev );
         log_device_open( peb, dev );
+        handle_get( id, H_DEVICE )->al_at_open = __atomic_load_n( &al_total, __ATOMIC_RELAXED );
         return id;
     case OAF_alcCloseDevice:
         if (!(h = handle_get( (uint32_t)a[0], H_DEVICE ))) return api->alcCloseDevice( NULL );
+        closed_al_calls = __atomic_load_n( &al_total, __ATOMIC_RELAXED ) - h->al_at_open;   /* for the log */
         if (!api->alcCloseDevice( h->host )) return ALC_FALSE;   /* contexts left */
         h->kind = H_FREE;
         return ALC_TRUE;
@@ -713,7 +803,7 @@ static uint64_t al_call( uint32_t func, const uint64_t *a )
     case OAF_alGetListeneri: api->alGetListeneri( A_I(0), A_P(1) ); break;
     case OAF_alGetListener3i: api->alGetListener3i( A_I(0), A_P(1), A_P(2), A_P(3) ); break;
     case OAF_alGetListeneriv: api->alGetListeneriv( A_I(0), A_P(1) ); break;
-    case OAF_alGenSources: api->alGenSources( A_I(0), A_P(1) ); break;
+    case OAF_alGenSources: api->alGenSources( A_I(0), A_P(1) ); log_gen( func, A_I(0), A_P(1) ); break;
     case OAF_alDeleteSources: api->alDeleteSources( A_I(0), A_P(1) ); break;
     case OAF_alIsSource: return (uint8_t)api->alIsSource( A_U(0) );
     case OAF_alSourcef: api->alSourcef( A_U(0), A_I(1), A_F(2) ); break;
@@ -738,7 +828,7 @@ static uint64_t al_call( uint32_t func, const uint64_t *a )
     case OAF_alSourcePause: api->alSourcePause( A_U(0) ); break;
     case OAF_alSourceQueueBuffers: api->alSourceQueueBuffers( A_U(0), A_I(1), A_P(2) ); break;
     case OAF_alSourceUnqueueBuffers: api->alSourceUnqueueBuffers( A_U(0), A_I(1), A_P(2) ); break;
-    case OAF_alGenBuffers: api->alGenBuffers( A_I(0), A_P(1) ); break;
+    case OAF_alGenBuffers: api->alGenBuffers( A_I(0), A_P(1) ); log_gen( func, A_I(0), A_P(1) ); break;
     case OAF_alDeleteBuffers: api->alDeleteBuffers( A_I(0), A_P(1) ); break;
     case OAF_alIsBuffer: return (uint8_t)api->alIsBuffer( A_U(0) );
     case OAF_alBufferData: api->alBufferData( A_U(0), A_I(1), A_P(2), A_I(3), A_I(4) ); break;
@@ -776,6 +866,11 @@ static uint64_t al_call( uint32_t func, const uint64_t *a )
     case OAF_alGetSourcei64SOFT: api->alGetSourcei64SOFT( A_U(0), A_I(1), A_P(2) ); break;
     case OAF_alGetSource3i64SOFT: api->alGetSource3i64SOFT( A_U(0), A_I(1), A_P(2), A_P(3), A_P(4) ); break;
     case OAF_alGetSourcei64vSOFT: api->alGetSourcei64vSOFT( A_U(0), A_I(1), A_P(2) ); break;
+    /* EAX (round 6 item 10) */
+    case OAF_EAXSet: return (uint64_t)(uint32_t)api->EAXSet( A_P(0), A_U(1), A_U(2), A_P(3), A_U(4) );
+    case OAF_EAXGet: return (uint64_t)(uint32_t)api->EAXGet( A_P(0), A_U(1), A_U(2), A_P(3), A_U(4) );
+    case OAF_EAXSetBufferMode: return (uint8_t)api->EAXSetBufferMode( A_I(0), A_P(1), A_I(2) );
+    case OAF_EAXGetBufferMode: return (uint64_t)(uint32_t)api->EAXGetBufferMode( A_U(0), A_P(1) );
     default: break;   /* the ALC, PE-only and unsupported entries never come here */
     }
     return 0;
@@ -821,6 +916,8 @@ static oa_status openal_call( struct openal32_call_params *params, int wow64 )
     log_lifecycle( func, a, params->ret );
     pthread_mutex_unlock( &lock );
     if (func == OAF_alcIsExtensionPresent) log_query( func, A_P(1), params->ret ? "1" : "0" );
+    else if (func == OAF_alcGetString) log_alc_string( a, params->ret );   /* round 6 item 10 */
+    else if (func == OAF_alcGetIntegerv) log_alc_integer( a );
     return 0;
 }
 

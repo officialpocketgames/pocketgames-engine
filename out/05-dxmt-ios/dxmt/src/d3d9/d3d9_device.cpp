@@ -23,6 +23,7 @@
 #include "d3d9_ia_element.hpp"
 #include "d3d9_vertex_input.hpp" // MYIOSDECK spec 07 clarification 6
 #include "d3d9_frame_trace.hpp"  // MYIOSDECK spec 07 clarification 9
+#include "d3d9_caps_log.hpp"     // MYIOSDECK spec 07 clarification 14
 #include "d3d9_interface.hpp"
 #include "d3d9_matrix.hpp"
 #include "d3d9_point_size.hpp"
@@ -1880,9 +1881,14 @@ MTLD3D9Device::GetAvailableTextureMem() {
   // tests assert a near-constant report across twenty render-target creates;
   // DXVK's ChangeReportedMemory early-outs on IsExtended the same way).
   const int64_t used = m_isEx ? 0 : reportedTextureMemory();
-  return available_texture_mem_bytes(
+  const UINT available = available_texture_mem_bytes(
       m_metalDevice.recommendedMaxWorkingSetSize(), m_metalDevice.hasUnifiedMemory(), cap_bytes, used
   );
+  // MYIOSDECK spec 07 clarification 14: the first answer, with the caps lines
+  static std::atomic<bool> logged{false};
+  if (!logged.exchange(true))
+    Logger::info(d9caps::TextureMemLine(uint64_t(available)));
+  return available;
 }
 HRESULT STDMETHODCALLTYPE
 MTLD3D9Device::EvictManagedResources() {

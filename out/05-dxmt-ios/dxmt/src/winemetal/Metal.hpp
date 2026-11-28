@@ -3,7 +3,8 @@
 // v0.4-d3d9 (e8dd4c6), marked inline (see LICENSE-NOTES.md). Changed for spec 05
 // clarification 10: LGPL-2.1-or-later blocks from steamac's DXMT patches 0008 and 0011,
 // marked inline, and the residency-set wrappers 0023 needs (MYIOSDECK's own). Spec 05
-// clarification 20: the compute pipeline info's new field. Upstream: DXMT a3a6e8f, MIT.
+// clarification 20: the compute pipeline info's new field. The build 109 regression: Reference
+// is returned in a register on ARM64EC. Upstream: DXMT a3a6e8f, MIT.
 
 #include "./winemetal.h"
 #include <cstddef>
@@ -65,7 +66,18 @@ public:
   }
 };
 
-template <typename Class> class Reference : public Class {
+/* MYIOSDECK spec 05, the build 109 regression: on ARM64EC a Reference is returned in a
+   register, so no function returning one by value gets an entry or exit thunk that shifts its
+   arguments under a name plain functions share (util/com/com_pointer.hpp says why). */
+#ifndef DXMT_ARM64EC_TRIVIAL_ABI
+#if defined(__clang__) && (defined(__arm64ec__) || defined(_M_ARM64EC))
+#define DXMT_ARM64EC_TRIVIAL_ABI [[clang::trivial_abi]]
+#else
+#define DXMT_ARM64EC_TRIVIAL_ABI
+#endif
+#endif
+
+template <typename Class> class DXMT_ARM64EC_TRIVIAL_ABI Reference : public Class {
 public:
   Reference() {
     this->handle = NULL_OBJECT_HANDLE;

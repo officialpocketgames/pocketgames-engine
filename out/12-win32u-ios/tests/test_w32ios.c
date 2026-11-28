@@ -586,6 +586,43 @@ static void test_first_show( void )
     CHECK( !strcmp( w32ios_foreground_reason_name( NULL, 0, 0 ), "activated" ) );
 }
 
+/* item 16: user32 init of a process, as w32ios_initialize_client_procs runs it: init_user (and
+ * winstation_init) for the session's first process only, then the per-process connection */
+struct d16_proc { int has_desktop, connected, connects; };
+
+static void d16_user32_init( struct d16_proc *p, int *session_init_done )
+{
+    if (!*session_init_done) { *session_init_done = 1; p->has_desktop = 1; }   /* init_user */
+    if (w32ios_desktop_connect_due( p->has_desktop, p->connected ))
+    {
+        p->connected = 1;
+        p->connects++;
+        p->has_desktop = 1;   /* winstation_init: WinSta0\Default */
+    }
+}
+
+static void test_desktop_at_user32_init( void )
+{
+    struct d16_proc first = { 0 }, game = { 0 }, child = { 1, 0, 0 };
+    int session_init_done = 0;
+
+    CHECK( w32ios_desktop_connect_due( 0, 0 ) );
+    CHECK( !w32ios_desktop_connect_due( 1, 0 ) );
+    CHECK( !w32ios_desktop_connect_due( 0, 1 ) );   /* once per process */
+
+    d16_user32_init( &first, &session_init_done );   /* the session's first process */
+    CHECK( first.has_desktop && !first.connects );
+    /* a later program with no parent that never creates a window: has a desktop after user32
+     * init (so its GetKeyState finds a queue on the server) */
+    d16_user32_init( &game, &session_init_done );
+    CHECK( game.has_desktop );
+    CHECK_EQ( game.connects, 1 );
+    d16_user32_init( &game, &session_init_done );    /* a second init doesn't repeat it */
+    CHECK_EQ( game.connects, 1 );
+    d16_user32_init( &child, &session_init_done );   /* a child inherits its parent's */
+    CHECK( child.has_desktop && !child.connects );
+}
+
 static void test_pp_table( void )
 {
     static struct w32ios_pp_table table;
@@ -958,6 +995,7 @@ int main( void )
     test_init_user_mark();
     test_toplevel_report();
     test_first_show();
+    test_desktop_at_user32_init();
     test_client_procs();
     test_builtin_action();
     test_ceiling();

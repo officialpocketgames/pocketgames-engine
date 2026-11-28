@@ -30,6 +30,8 @@ run test_round4 "$SRC/ios_lock.c" "$SRC/ios_diag_pure.c" "$HERE/test_round4.c"
 run test_fd "$SRC/ios_fd.c" "$HERE/test_fd.c"
 # spec 09 round 8 item 12: the directory cache (real directories in $TMPDIR, the cost of a miss)
 run test_dircache "$SRC/ios_dircache.c" "$HERE/test_dircache.c"
+# spec 09 item 13: the missing-path cache (and a miss's cost on the host before and after)
+run test_negcache "$SRC/ios_negcache.c" "$SRC/ios_dircache.c" "$HERE/test_negcache.c"
 # spec 09 Parts A and C2: boot failures come back by longjmp, as build-ios.sh compiles ntdll
 run test_noexit -DWINE_IOS -include "$SRC/ios_noexit.h" "$SRC/ios_pure.c" "$HERE/test_noexit.c"
 

@@ -40,6 +40,7 @@
 #include "ios_diag_pure.h"      /* spec 09 round 4 */
 #include "ios_fd.h"             /* spec 09 round 7 */
 #include "ios_dircache.h"       /* spec 09 round 8 */
+#include "ios_negcache.h"       /* spec 09 item 13 */
 
 #ifdef WINE_IOS
 
@@ -89,6 +90,8 @@ void ios_thread_started( DWORD tid, unsigned int unix_tid )
     unsigned int i, expected;
 
     if (!unix_tid || !tid) return;
+    /* spec 09 item 14: which thread is the program's launch (session) thread */
+    if (proc && ios_is_session_thread()) proc->session_tid = tid;
     /* a stale entry for a reused port name (a thread that died without leaving) */
     for (i = 0; i < IOS_ALERT_SLOTS; i++)
     {
@@ -332,17 +335,25 @@ void ios_files_lookup( const UNICODE_STRING *nt_name, NTSTATUS status, int api, 
     if (ios_lookup_note( lookup_stats, now_us / 1000 + 1, path, (unsigned int)status, api,
                          (unsigned int)min( now_us - start_us, 0xffffffffull ), line, sizeof(line) ))
     {
-        uint64_t lookups, hits, reads;
+        static struct ios_negcache_stats nc_prev;   /* spec 09 item 13 */
+        struct ios_negcache_stats nc;
+        uint64_t lookups, hits, reads, nc_lookups, nc_hits;
 
         ios_dircache_get_stats( &dc );
         lookups = dc.lookups - prev.lookups;
         hits = dc.hits - prev.hits;
         reads = dc.reads - prev.reads;
         prev = dc;
-        ios_log( "[files] thread %04x of process %04x: %s; directory cache %u folders, %llu KB, %llu%% of %llu "
-                 "lookups answered, %llu reads, %llu evicted\n", (int)HandleToULong( teb->ClientId.UniqueThread ),
-                 (int)HandleToULong( teb->ClientId.UniqueProcess ), line, dc.dirs,
-                 (unsigned long long)(dc.bytes >> 10), lookups ? (unsigned long long)(hits * 100 / lookups) : 0ull,
+        ios_negcache_get_stats( &nc );
+        nc_lookups = nc.lookups - nc_prev.lookups;
+        nc_hits = nc.hits - nc_prev.hits;
+        nc_prev = nc;
+        ios_log( "[files] thread %04x of process %04x: %s; missing-path cache %u paths, %llu%% of %llu lookups "
+                 "answered; directory cache %u folders, %llu KB, %llu%% of %llu lookups answered, %llu reads, "
+                 "%llu evicted\n", (int)HandleToULong( teb->ClientId.UniqueThread ),
+                 (int)HandleToULong( teb->ClientId.UniqueProcess ), line, nc.entries,
+                 nc_lookups ? (unsigned long long)(nc_hits * 100 / nc_lookups) : 0ull, (unsigned long long)nc_lookups,
+                 dc.dirs, (unsigned long long)(dc.bytes >> 10), lookups ? (unsigned long long)(hits * 100 / lookups) : 0ull,
                  (unsigned long long)lookups, (unsigned long long)reads, (unsigned long long)dc.evicted );
     }
 }
@@ -540,6 +551,9 @@ static void __attribute__((noreturn)) session_return( int exit_code )
 {
     jmp_buf *own = own_exit_buf;
 
+    /* MYIOSDECK: a boot that failed before spec 11's handlers took over (Part D2) comes back
+     * here too: the boot fault logger never stays in front of the app's handlers */
+    ios_boot_fault_logger_remove();
     ios_set_thread_proc( NULL );
     own_exit_buf = NULL;
     if (wine_launched_process_did_exit) wine_launched_process_did_exit( exit_code );
@@ -705,7 +719,7 @@ void ios_thread_leave( int status )
     BOOL session, mine;
     unsigned int pid;
     LONG left;
-    int code;
+    int code, report;
 
     if (!teb) native_thread_exit( status );
     pid = HandleToULong( teb->ClientId.UniqueProcess );   /* spec 34 Part H, below */
@@ -770,10 +784,19 @@ void ios_thread_leave( int status )
         if (ios_vk_release_process) ios_vk_release_process( pid );
         ios_mem_release_process( proc, FALSE );
         code = proc->exit_code;
+        /* spec 09 item 14: the launch thread was suspended for good among the leftovers: this
+         * thread reports the end in its place, once, where session_return would have */
+        report = ios_end_report( session, proc->session_lost, &proc->end_reported );
         mine = mark_dead_last( proc );   /* proc may be gone after this when !mine */
         ios_set_thread_proc( NULL );
         if (mine) ios_proc_free( proc );
         if (session) session_return( code );
+        if (report == IOS_END_REPORT_ENDING)
+        {
+            ios_log( "the program ended (exit code %d) with its launch thread stuck: the end is reported "
+                     "for it\n", code );
+            if (wine_launched_process_did_exit) wine_launched_process_did_exit( code );
+        }
         pthread_detach( pthread_self() );
         pthread_exit( NULL );
     }
@@ -817,14 +840,67 @@ static int leftover_in_wine( TEB *teb )
 /* round 4 (1.1): where a suspended thread stopped: the system call its stack pointer is inside
  * (the kernel stack; the name from its syscall frame, which a unix call made from that point
  * doesn't change), else guest code */
-static void leftover_place( unsigned int port, TEB *teb, char *buf, size_t len )
+/* item 14: where in guest code a suspended thread of the ending process stopped, as
+ * module+offset: a 32-bit thread's eip from its WoW64 CPU area (the i386 context after
+ * WOW64_CPURESERVED, 4-aligned, as RtlWow64GetCpuAreaInfo places it), else the native pc when it
+ * is in a PE image (ARM64EC code), else the x64 rip of an ARM64EC thread's emulated context */
+static void describe_guest_pc( struct ios_proc *proc, TEB *teb, unsigned long long host_pc, char *buf, size_t len )
+{
+    WOW_TEB *wow_teb = get_wow_teb( teb );
+    const char *kind = "pc";
+    char name[80];
+    ULONG_PTR guest = 0;
+    char *host, *base;
+
+    if (wow_teb)
+    {
+        const WOW64_CPURESERVED *cpu = teb->TlsSlots[WOW64_TLS_CPURESERVED];
+
+        if (cpu && cpu->Machine == IMAGE_FILE_MACHINE_I386)
+        {
+            const I386_CONTEXT *ctx = (const I386_CONTEXT *)(((ULONG_PTR)(cpu + 1) + 3) & ~(ULONG_PTR)3);
+            guest = ctx->Eip;
+            kind = "eip";
+        }
+    }
+    else if (host_pc && ios_vm_image_base( (void *)(ULONG_PTR)host_pc )) guest = host_pc;
+#ifdef __aarch64__
+    else if (teb->ChpeV2CpuAreaInfo && teb->ChpeV2CpuAreaInfo->ContextAmd64)
+    {
+        guest = teb->ChpeV2CpuAreaInfo->ContextAmd64->Pc;
+        kind = "rip";
+    }
+#endif
+    else guest = host_pc;
+    if (!guest)
+    {
+        snprintf( buf, len, "guest code" );
+        return;
+    }
+    host = ios_host_ptr( (void *)guest );
+    if (!(base = ios_vm_image_base( host )))
+    {
+        snprintf( buf, len, "guest code (%s %#lx, in no image)", kind, (unsigned long)guest );
+        return;
+    }
+    if (!ios_module_export_name( base, name, sizeof(name) ))
+    {
+        if (proc->pp_peb && base == (char *)ios_host_ptr( proc->pp_peb->ImageBaseAddress ))
+            snprintf( name, sizeof(name), "%s", proc->name );
+        else snprintf( name, sizeof(name), "the image at %p", base );
+    }
+    snprintf( buf, len, "guest code at %s+%#lx (%s %#lx)", name, (unsigned long)(host - base), kind,
+              (unsigned long)guest );
+}
+
+static void leftover_place( struct ios_proc *proc, unsigned int port, TEB *teb, char *buf, size_t len )
 {
     const struct ntdll_thread_data *data;
-    unsigned long long sp, lo;
+    unsigned long long sp, pc = 0, lo;
     const char *name;
     ULONG id;
 
-    if (!teb || ios_mach_thread_sp( port, &sp ))
+    if (!teb || ios_mach_thread_sp( port, &sp, &pc ))
     {
         snprintf( buf, len, "an unknown place" );
         return;
@@ -833,7 +909,7 @@ static void leftover_place( unsigned int port, TEB *teb, char *buf, size_t len )
     lo = (ULONG_PTR)data->kernel_stack;
     if (!lo || sp < lo || sp >= lo + kernel_stack_size || !data->syscall_frame)
     {
-        snprintf( buf, len, "guest code" );
+        describe_guest_pc( proc, teb, pc, buf, len );   /* item 14 */
         return;
     }
     /* the frame's syscall_id, at IOS_FRAME_SYSCALL_ID (0x120) of ios_syscall_frame.h, whose struct
@@ -890,13 +966,21 @@ static void forget_leftover_threads( struct ios_proc *proc, DWORD self )
                 action = IOS_LEFTOVER_RUNNING;
             else
             {
-                char where[96];
+                char where[200];
                 TEB *teb = leftover_teb( port );
 
                 /* round 4 (1.1): where it stopped, read once it is suspended */
-                leftover_place( port, teb, where, sizeof(where) );
+                leftover_place( proc, port, teb, where, sizeof(where) );
                 ios_log( "[proc] thread %04x of process %04x kept suspended: in %s\n", (int)tid,
                          teb ? (int)HandleToULong( teb->ClientId.UniqueProcess ) : 0, where );
+                /* item 14: the launch thread never returns to the app now: the end is reported
+                 * by the thread ending the process (ios_thread_leave) */
+                if (tid && tid == proc->session_tid)
+                {
+                    proc->session_lost = TRUE;
+                    ios_log( "[proc] thread %04x is process %u's launch thread: its end is reported for it\n",
+                             (int)tid, proc->serial );
+                }
                 ios_lock_thread_suspended( proc->serial, tid );
                 /* round 7 (10): it never runs again; its pipes to the server would stay in the
                  * app's file table for good */
@@ -964,6 +1048,14 @@ void ios_end_pseudo_process( int exit_code )
                  proc->name, (int)proc->pp_nb_threads - 1, IOS_END_WAIT_MS + IOS_LEFTOVER_WAIT_MS );
         finish_process( proc, exit_code );
         mark_dead_early( proc );
+        /* spec 09 item 14: the launch thread was suspended for good: report the end now, as the
+         * last thread will never leave to do it */
+        if (ios_end_report( ios_is_session_thread(), proc->session_lost, &proc->end_reported ) == IOS_END_REPORT_ENDING)
+        {
+            ios_log( "the program ended (exit code %d) with its launch thread stuck: the end is reported "
+                     "for it\n", exit_code );
+            if (wine_launched_process_did_exit) wine_launched_process_did_exit( exit_code );
+        }
     }
     ios_thread_leave( exit_code );
 }

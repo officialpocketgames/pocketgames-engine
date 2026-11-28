@@ -183,6 +183,12 @@ void alGetSourcei64SOFT( ALuint id, ALenum param, ALint64SOFT *v );
 void alGetSource3i64SOFT( ALuint id, ALenum param, ALint64SOFT *v1, ALint64SOFT *v2, ALint64SOFT *v3 );
 void alGetSourcei64vSOFT( ALuint id, ALenum param, ALint64SOFT *v );
 
+/* EAX 2.0-5.0, in OpenAL Soft built with ALSOFT_EAX (the first argument is a GUID) */
+ALenum EAXSet( const void *property_set, ALuint property, ALuint source, ALvoid *value, ALuint size );
+ALenum EAXGet( const void *property_set, ALuint property, ALuint source, ALvoid *value, ALuint size );
+ALboolean EAXSetBufferMode( ALsizei n, const ALuint *buffers, ALint value );
+ALenum EAXGetBufferMode( ALuint buffer, ALint *reserved );
+
 /* one member per export of the list, typed as the function above */
 struct oa_api
 {

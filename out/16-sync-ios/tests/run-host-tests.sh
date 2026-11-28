@@ -48,8 +48,66 @@ for cc in $COMPILERS; do
     done
 done
 
-# spec 00 F: no API an App Store build must not use, here and in the files added to other trees
+# spec 16 N1: the PE file's wait-on-address queue under stress. The functions are cut out of
+# pe/dlls/ntdll/sync.c (from "struct futex_entry" to the end of RtlWakeAddressSingle).
+# FUTEX_SRC=<file> runs the harness on another copy instead (only read), e.g. upstream's
+# refs/wine-11.4/dlls/ntdll/sync.c, which fails it (TESTS.md).
+FUTEX_SRC=${FUTEX_SRC:-"$ROOT/pe/dlls/ntdll/sync.c"}
+extract_futex() {
+    awk '/^struct futex_entry$/ { on = 1 }
+         on { print }
+         on && /^void WINAPI RtlWakeAddressSingle/ { last = 1 }
+         last && /^}$/ { exit }' "$1" > "$2"
+    grep -q 'RtlWakeAddressSingle' "$2"
+}
+mkdir -p "$OUT/futex"
+if ! extract_futex "$FUTEX_SRC" "$OUT/futex/futex_fragment.c"; then
+    echo "FAIL: the wait-on-address functions were not found in $FUTEX_SRC"
+    status=1
+else
+    for cc in $COMPILERS; do
+        echo "== $cc test_futex_queue"
+        # shellcheck disable=SC2086
+        if ! $cc $FLAGS -Wno-unused-function -I"$OUT/futex" -o "$OUT/test_futex_queue" "$HERE/test_futex_queue.c"; then
+            echo "FAIL: test_futex_queue does not build with $cc"
+            status=1
+        elif ! "$OUT/test_futex_queue"; then
+            echo "FAIL: test_futex_queue ($cc)"
+            status=1
+        fi
+    done
+fi
+
 REPO=$(cd "$ROOT/../.." && pwd)
+
+# spec 16 N1: NtAlertMultipleThreadByThreadId in spec 09's ntdll-unix/sync.c (from "union
+# tid_alert_entry" to the end of NtAlertThreadByThreadId), compiled with WINE_IOS
+extract_alert() {
+    awk '/^union tid_alert_entry$/ { on = 1 }
+         on { print }
+         on && /^NTSTATUS WINAPI NtAlertThreadByThreadId/ { last = 1 }
+         last && /^}$/ { exit }' "$1" > "$2"
+    grep -q 'NtAlertThreadByThreadId' "$2"
+}
+mkdir -p "$OUT/alert"
+if ! extract_alert "$REPO/out/09-ntdll-processes/ntdll-unix/sync.c" "$OUT/alert/alert_fragment.c"; then
+    echo "FAIL: the thread-id alert code was not found in out/09-ntdll-processes/ntdll-unix/sync.c"
+    status=1
+else
+    for cc in $COMPILERS; do
+        echo "== $cc test_alert_batch"
+        # shellcheck disable=SC2086
+        if ! $cc $FLAGS -Wno-unused-function -I"$OUT/alert" -o "$OUT/test_alert_batch" "$HERE/test_alert_batch.c"; then
+            echo "FAIL: test_alert_batch does not build with $cc"
+            status=1
+        elif ! "$OUT/test_alert_batch"; then
+            echo "FAIL: test_alert_batch ($cc)"
+            status=1
+        fi
+    done
+fi
+
+# spec 00 F: no API an App Store build must not use, here and in the files added to other trees
 echo "== check-app-store.sh"
 sh "$REPO/check-app-store.sh" "$ROOT" \
     "$REPO/out/08-wineserver-ios/server/event.c" "$REPO/out/08-wineserver-ios/server/semaphore.c" \

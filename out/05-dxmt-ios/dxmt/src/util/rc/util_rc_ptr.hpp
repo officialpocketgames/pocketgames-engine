@@ -13,6 +13,17 @@
 #include <ostream>
 #include "../util_likely.hpp"
 
+/* Changed for MYIOSDECK (spec 05, the build 109 regression): on ARM64EC an Rc is returned in a
+   register, so no function returning one by value gets an entry or exit thunk that shifts its
+   arguments under a name plain functions share (util/com/com_pointer.hpp says why). */
+#ifndef DXMT_ARM64EC_TRIVIAL_ABI
+#if defined(__clang__) && (defined(__arm64ec__) || defined(_M_ARM64EC))
+#define DXMT_ARM64EC_TRIVIAL_ABI [[clang::trivial_abi]]
+#else
+#define DXMT_ARM64EC_TRIVIAL_ABI
+#endif
+#endif
+
 namespace dxmt {
 
 /**
@@ -22,7 +33,7 @@ namespace dxmt {
  * and \c decRef methods that adjust the reference count.
  * \tparam T Object type
  */
-template <typename T> class Rc {
+template <typename T> class DXMT_ARM64EC_TRIVIAL_ABI Rc {
   template <typename Tx> friend class Rc;
 
 public:

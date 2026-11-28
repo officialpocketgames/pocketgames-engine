@@ -79,4 +79,26 @@ static inline void ios_rawinput_hid_shape( unsigned int report_len, unsigned int
     *size = report_len;
 }
 
+/* Spec 08 item 14 (build 109): requests that need the calling thread's message queue when
+ * get_current_queue() can't make one (the thread has no desktop yet). Each kind is logged once. */
+enum ios_no_queue_kind
+{
+    IOS_NOQ_GET_KEY_STATE,
+    IOS_NOQ_SET_KEY_STATE,
+    IOS_NOQ_SET_QUEUE_FD,
+    IOS_NOQ_SEND_MESSAGE,
+    IOS_NOQ_SEND_HARDWARE_MESSAGE,
+    IOS_NOQ_SET_WIN_TIMER,
+    IOS_NOQ_COUNT
+};
+
+/* 1 the first time a kind is seen (its bit is then set in *logged), 0 after that or for a kind
+ * out of range */
+static inline int ios_no_queue_first( unsigned int *logged, unsigned int kind )
+{
+    if (kind >= IOS_NOQ_COUNT || (*logged & (1u << kind))) return 0;
+    *logged |= 1u << kind;
+    return 1;
+}
+
 #endif /* MYIOSDECK_SERVER_IOS_QUEUE_PURE_H */

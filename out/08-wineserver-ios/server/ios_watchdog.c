@@ -31,6 +31,7 @@
 #include <mach/vm_map.h>
 
 #include "ios_server.h"
+#include "ios_sigmask.h"
 #include "ios_watchdog_rules.h"
 
 #define CHECK_INTERVAL_US  250000
@@ -134,9 +135,12 @@ static void dump_server_thread(void)
     thread_act_t port = __atomic_load_n( &server_port, __ATOMIC_ACQUIRE );
     unsigned long long frames[MAX_FRAMES];
     arm_thread_state64_t state;
+    arm_exception_state64_t exc;
     mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
-    kern_return_t kr;
+    mach_msg_type_number_t exc_count = ARM_EXCEPTION_STATE64_COUNT;
+    kern_return_t kr, exc_kr = KERN_FAILURE;
     char line[MAX_FRAMES * 19 + 1];
+    const char *kind;
     unsigned int n = 0, i;
     size_t len = 0;
 
@@ -158,6 +162,8 @@ static void dump_server_thread(void)
                          (unsigned long long)arm_thread_state64_get_fp( state ),
                          (unsigned long long)arm_thread_state64_get_sp( state ),
                          read_memory, NULL, frames, MAX_FRAMES );
+    /* item 14: the last exception (far, esr), so a stall that is a fault loop says so */
+    exc_kr = thread_get_state( port, ARM_EXCEPTION_STATE64, (thread_state_t)&exc, &exc_count );
     thread_resume( port );
 
     if (kr != KERN_SUCCESS)
@@ -165,6 +171,26 @@ static void dump_server_thread(void)
         ws_log( "watchdog: thread_get_state of the server thread failed: %d", kr );
         return;
     }
+
+    if (exc_kr == KERN_SUCCESS)
+    {
+        char ec[16];
+
+        if (!(kind = ios_wd_esr_class( exc.__esr )))
+        {
+            snprintf( ec, sizeof(ec), "EC 0x%02x", (exc.__esr >> 26) & 0x3f );
+            kind = ec;
+        }
+        ws_log( "watchdog: server thread pc 0x%llx x0 0x%llx; last exception: far 0x%llx esr 0x%08x (%s)%s",
+                (unsigned long long)arm_thread_state64_get_pc( state ),
+                (unsigned long long)state.__x[0], (unsigned long long)exc.__far, exc.__esr, kind,
+                ios_wd_esr_is_fault( exc.__esr ) ? ": a fault; a stall with the same pc in every dump "
+                "is the thread re-running a faulting instruction" : "" );
+    }
+    else
+        ws_log( "watchdog: server thread pc 0x%llx x0 0x%llx; exception state not read: %d",
+                (unsigned long long)arm_thread_state64_get_pc( state ),
+                (unsigned long long)state.__x[0], exc_kr );
 
     /* the raw addresses first: looking them up can block if the server holds the loader lock */
     line[0] = 0;
@@ -179,12 +205,11 @@ static void dump_server_thread(void)
 static void *watchdog_thread( void *arg )
 {
     struct ios_wd_state st;
-    sigset_t all;
 
     (void)arg;
-    /* the Windows threads' signal handlers assume a Windows thread */
-    sigfillset( &all );
-    pthread_sigmask( SIG_BLOCK, &all, NULL );
+    /* the Windows threads' signal handlers assume a Windows thread; the server thread's mask
+     * (item 14: synchronous signals unblocked, so a fault here can't spin either) */
+    ios_apply_server_sigmask();
     pthread_setname_np( "wineserver-watchdog" );
     memset( &st, 0, sizeof(st) );
 

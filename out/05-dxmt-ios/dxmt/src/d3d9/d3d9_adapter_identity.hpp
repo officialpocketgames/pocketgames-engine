@@ -11,7 +11,8 @@
 // PG_D3D9_ADAPTER=metal gives back the Apple identity (0x106B, 1, the Metal device's name, the
 // newest-driver version). A value that is neither is ignored, with a line, and the default used.
 // Nothing else follows from the identity: caps, formats and memory stay what the device supports.
-// Direct3D 10/11 and DXGI keep their own.
+// Direct3D 10/11 and DXGI keep their own. Spec 07 clarification 14: except the depth formats
+// probed, which follow the card reported (DepthFormatOffered).
 //
 // Pure (no Windows types), so tests/test_d3d9_adapter.cpp builds it as it is.
 
@@ -151,6 +152,63 @@ inline std::string
 MalformedLine(const char *value) {
   return std::string("[d3d9] PG_D3D9_ADAPTER \"") + (value ? value : "") +
          "\" is neither <vendor hex>:<device hex>:<description> nor metal; ignored";
+}
+
+/* ---- Spec 07 clarification 14: depth formats consistent with the reported card ---- */
+
+constexpr uint32_t kAtiVendor = 0x1002;
+
+constexpr uint32_t
+FourCC(char a, char b, char c, char d) {
+  return uint32_t(uint8_t(a)) | uint32_t(uint8_t(b)) << 8 | uint32_t(uint8_t(c)) << 16 | uint32_t(uint8_t(d)) << 24;
+}
+
+constexpr uint32_t kFormatINTZ = FourCC('I', 'N', 'T', 'Z');
+constexpr uint32_t kFormatRAWZ = FourCC('R', 'A', 'W', 'Z');
+constexpr uint32_t kFormatDF16 = FourCC('D', 'F', '1', '6');
+constexpr uint32_t kFormatDF24 = FourCC('D', 'F', '2', '4');
+constexpr uint32_t kFormatD15S1 = 73;   /* D3DFMT_D15S1 */
+constexpr uint32_t kFormatD24X4S4 = 79; /* D3DFMT_D24X4S4 */
+
+enum class DepthVendor { Nvidia, Ati, Other };
+
+inline DepthVendor
+DepthVendorOf(uint32_t vendor) {
+  if (vendor == kNvidiaVendor)
+    return DepthVendor::Nvidia;
+  if (vendor == kAtiVendor)
+    return DepthVendor::Ati;
+  return DepthVendor::Other;
+}
+
+/* Whether a depth format the frontend can make is offered (CheckDeviceFormat,
+   CheckDepthStencilMatch, CheckDeviceMultiSampleType) under the identity:
+   - DF16 and DF24 are ATI's: an NVIDIA identity refuses them, as that card does;
+   - D15S1 and D24X4S4 are stored as Depth32Float_Stencil8, not exactly (their stencil isn't 1 or
+     4 bits), so no identity offers them;
+   - INTZ stays offered (NVIDIA from the GeForce 8, ATI from the Radeon HD 4000); RAWZ was never
+     offered (the frontend can't make it) and stays refused.
+   Every other format: as before. Creating a refused format still works (probe-conservative,
+   create-permissive, as the frontend does for depth cubes). */
+inline bool
+DepthFormatOffered(DepthVendor vendor, uint32_t format) {
+  if (format == kFormatDF16 || format == kFormatDF24)
+    return vendor != DepthVendor::Nvidia;
+  if (format == kFormatD15S1 || format == kFormatD24X4S4)
+    return false;
+  return true;
+}
+
+/* The choice, logged once: "[d3d9] depth formats for the NVIDIA identity: INTZ offered; DF16, DF24
+   refused (ATI's); RAWZ refused (not made); D15S1, D24X4S4 refused (not stored exactly)" */
+inline std::string
+DepthChoiceLine(DepthVendor vendor) {
+  const char *who = vendor == DepthVendor::Nvidia ? "the NVIDIA identity"
+                    : vendor == DepthVendor::Ati  ? "the ATI identity"
+                                                  : "this identity";
+  std::string line = std::string("[d3d9] depth formats for ") + who + ": INTZ offered; ";
+  line += vendor == DepthVendor::Nvidia ? "DF16, DF24 refused (ATI's)" : "DF16, DF24 offered";
+  return line + "; RAWZ refused (not made); D15S1, D24X4S4 refused (not stored exactly)";
 }
 
 } // namespace dxmt::d9adapter

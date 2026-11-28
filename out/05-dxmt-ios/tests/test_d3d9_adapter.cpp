@@ -111,6 +111,54 @@ TestHex() {
   CHECK(!ParseHex16("-1", &v));
 }
 
+/* Spec 07 clarification 14: the depth formats per identity, and the choice's line */
+void
+TestDepthFormats() {
+  CHECK(DepthVendorOf(kNvidiaVendor) == DepthVendor::Nvidia);
+  CHECK(DepthVendorOf(0x1002) == DepthVendor::Ati);
+  CHECK(DepthVendorOf(kAppleVendor) == DepthVendor::Other);
+  CHECK(DepthVendorOf(0x8086) == DepthVendor::Other);
+  /* the default identity is the NVIDIA one; PG_D3D9_ADAPTER can name an ATI card */
+  bool malformed = true;
+  CHECK(DepthVendorOf(Choose(nullptr, "Apple GPU", &malformed).vendor) == DepthVendor::Nvidia);
+  CHECK(DepthVendorOf(Choose("1002:9442:ATI Radeon HD 4850", "Apple GPU", &malformed).vendor) == DepthVendor::Ati);
+  CHECK(!malformed);
+  CHECK(DepthVendorOf(Choose("metal", "Apple GPU", &malformed).vendor) == DepthVendor::Other);
+
+  const uint32_t d24s8 = 75, d16 = 80, d24x8 = 77, d32f = 82;
+  /* NVIDIA: INTZ yes, DF16 / DF24 no (ATI's), D15S1 / D24X4S4 no (not stored exactly) */
+  CHECK(DepthFormatOffered(DepthVendor::Nvidia, kFormatINTZ));
+  CHECK(!DepthFormatOffered(DepthVendor::Nvidia, kFormatDF16));
+  CHECK(!DepthFormatOffered(DepthVendor::Nvidia, kFormatDF24));
+  CHECK(!DepthFormatOffered(DepthVendor::Nvidia, kFormatD15S1));
+  CHECK(!DepthFormatOffered(DepthVendor::Nvidia, kFormatD24X4S4));
+  /* ATI: DF16 / DF24 yes, INTZ yes */
+  CHECK(DepthFormatOffered(DepthVendor::Ati, kFormatDF16));
+  CHECK(DepthFormatOffered(DepthVendor::Ati, kFormatDF24));
+  CHECK(DepthFormatOffered(DepthVendor::Ati, kFormatINTZ));
+  CHECK(!DepthFormatOffered(DepthVendor::Ati, kFormatD15S1));
+  CHECK(!DepthFormatOffered(DepthVendor::Ati, kFormatD24X4S4));
+  /* any other identity: as before but the two inexact ones */
+  CHECK(DepthFormatOffered(DepthVendor::Other, kFormatDF16) && DepthFormatOffered(DepthVendor::Other, kFormatDF24));
+  CHECK(!DepthFormatOffered(DepthVendor::Other, kFormatD15S1));
+  /* the plain depth formats: every identity */
+  for (DepthVendor v : {DepthVendor::Nvidia, DepthVendor::Ati, DepthVendor::Other})
+    for (uint32_t f : {d24s8, d16, d24x8, d32f})
+      CHECK(DepthFormatOffered(v, f));
+  /* RAWZ isn't in this policy: the frontend never makes it, so the format checks refuse it */
+  CHECK(kFormatRAWZ == FourCC('R', 'A', 'W', 'Z'));
+
+  CHECK(DepthChoiceLine(DepthVendor::Nvidia) ==
+        "[d3d9] depth formats for the NVIDIA identity: INTZ offered; DF16, DF24 refused (ATI's); RAWZ refused (not "
+        "made); D15S1, D24X4S4 refused (not stored exactly)");
+  CHECK(DepthChoiceLine(DepthVendor::Ati) ==
+        "[d3d9] depth formats for the ATI identity: INTZ offered; DF16, DF24 offered; RAWZ refused (not made); "
+        "D15S1, D24X4S4 refused (not stored exactly)");
+  CHECK(DepthChoiceLine(DepthVendor::Other).rfind("[d3d9] depth formats for this identity: INTZ offered; DF16, "
+                                                  "DF24 offered;",
+                                                  0) == 0);
+}
+
 } // namespace
 
 int
@@ -120,5 +168,6 @@ main() {
   TestMetal();
   TestMalformed();
   TestHex();
+  TestDepthFormats();
   return TestSummary("test_d3d9_adapter");
 }

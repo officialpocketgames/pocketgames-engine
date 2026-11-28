@@ -14,6 +14,17 @@
 // - CapsLines: once per process, at the first GetDeviceCaps, the caps that decide a shader path.
 // - ShaderCounts: the shaders created, by version token, every 10 s while it changes:
 //     [d3d9] shaders created: vs_3_0 <n>, ps_3_0 <n>, vs_2_0 <n>, …
+// Spec 07 clarification 14: a game's 900 multisample probes a second took all 20 lines, and OK
+// answers weren't logged, so the deciding answer stayed hidden. Now:
+// - MultiSampleLog: CheckDeviceMultiSampleType's answers, one line per format with the sample
+//   counts answered OK and refused, written 1 s after its answers stop growing (again if they
+//   grow);
+// - FormatAnswerLog: every distinct CheckDeviceFormat answer once, OK included, up to
+//   kFormatLines, then counted every 10 s;
+// - CheckLog keeps CheckDepthStencilMatch, CheckDeviceFormatConversion and a non-HAL device
+//   type's multisample answers;
+// - CapsLines also gives PrimitiveMiscCaps, DevCaps2, TextureFilterCaps and
+//   VertexTextureFilterCaps; TextureMemLine the first GetAvailableTextureMem answer.
 //
 // Pure: no Windows types (CapsOf copies D3DCAPS9's fields by name), so the host test
 // (tests/test_d3d9_caps_log.cpp) builds it as it is. The values are Microsoft's d3d9types.h and
@@ -130,6 +141,40 @@ constexpr BitName kFilterCapsNames[] = {
     {0x10000000, "MAGFGAUSSIANQUAD"},
 };
 
+/* D3DPMISCCAPS_* (clarification 14) */
+constexpr BitName kMiscCapsNames[] = {
+    {0x00000002, "MASKZ"},
+    {0x00000004, "LINEPATTERNREP"},
+    {0x00000010, "CULLNONE"},
+    {0x00000020, "CULLCW"},
+    {0x00000040, "CULLCCW"},
+    {0x00000080, "COLORWRITEENABLE"},
+    {0x00000100, "CLIPPLANESCALEDPOINTS"},
+    {0x00000200, "CLIPTLVERTS"},
+    {0x00000400, "TSSARGTEMP"},
+    {0x00000800, "BLENDOP"},
+    {0x00001000, "NULLREFERENCE"},
+    {0x00004000, "INDEPENDENTWRITEMASKS"},
+    {0x00008000, "PERSTAGECONSTANT"},
+    {0x00010000, "FOGANDSPECULARALPHA"},
+    {0x00020000, "SEPARATEALPHABLEND"},
+    {0x00040000, "MRTINDEPENDENTBITDEPTHS"},
+    {0x00080000, "MRTPOSTPIXELSHADERBLENDING"},
+    {0x00100000, "FOGVERTEXCLAMPED"},
+    {0x00200000, "POSTBLENDSRGBCONVERT"},
+};
+
+/* D3DDEVCAPS2_* (clarification 14) */
+constexpr BitName kDevCaps2Names[] = {
+    {0x00000001, "STREAMOFFSET"},
+    {0x00000002, "DMAPNPATCH"},
+    {0x00000004, "ADAPTIVETESSRTPATCH"},
+    {0x00000008, "ADAPTIVETESSNPATCH"},
+    {0x00000010, "CAN_STRETCHRECT_FROM_TEXTURES"},
+    {0x00000020, "PRESAMPLEDDMAPNPATCH"},
+    {0x00000040, "VERTEXELEMENTSCANSHARESTREAMOFFSET"},
+};
+
 /* D3DVS20CAPS_*, D3DPS20CAPS_* */
 constexpr BitName kVs20CapsNames[] = {{0x1, "PREDICATION"}};
 constexpr BitName kPs20CapsNames[] = {
@@ -204,9 +249,11 @@ MultiSampleName(uint32_t type) {
   return std::to_string(type) + " samples";
 }
 
-/* A success other than D3D_OK has a name too. */
+/* A success other than D3D_OK has a name too (and D3D_OK, clarification 14's OK lines). */
 inline std::string
 AnswerName(int32_t hr) {
+  if (hr == 0)
+    return "D3D_OK";
   if (uint32_t(hr) == kNoAutogen)
     return "D3DOK_NOAUTOGEN";
   if (hr == 1)
@@ -326,6 +373,8 @@ struct CapsView {
   uint32_t num_rts = 0, max_texture_width = 0, max_texture_height = 0;
   uint32_t texture_caps = 0, raster_caps = 0, decl_types = 0, stretch_rect_filter = 0;
   uint32_t max_vs30_slots = 0, max_ps30_slots = 0;
+  /* clarification 14 */
+  uint32_t primitive_misc = 0, dev_caps2 = 0, texture_filter = 0, vertex_texture_filter = 0;
 };
 
 template <typename Caps>
@@ -355,6 +404,10 @@ CapsOf(const Caps &c) {
   v.stretch_rect_filter = uint32_t(c.StretchRectFilterCaps);
   v.max_vs30_slots = uint32_t(c.MaxVertexShader30InstructionSlots);
   v.max_ps30_slots = uint32_t(c.MaxPixelShader30InstructionSlots);
+  v.primitive_misc = uint32_t(c.PrimitiveMiscCaps);
+  v.dev_caps2 = uint32_t(c.DevCaps2);
+  v.texture_filter = uint32_t(c.TextureFilterCaps);
+  v.vertex_texture_filter = uint32_t(c.VertexTextureFilterCaps);
   return v;
 }
 
@@ -383,8 +436,246 @@ CapsLines(const CapsView &c) {
       "[d3d9] caps: DeclTypes " + MaskText(c.decl_types, kDeclTypeNames) + "; StretchRectFilterCaps " +
       MaskText(c.stretch_rect_filter, kFilterCapsNames)
   );
+  /* clarification 14 */
+  lines.push_back(
+      "[d3d9] caps: PrimitiveMiscCaps " + MaskText(c.primitive_misc, kMiscCapsNames) + "; DevCaps2 " +
+      MaskText(c.dev_caps2, kDevCaps2Names)
+  );
+  lines.push_back(
+      "[d3d9] caps: TextureFilterCaps " + MaskText(c.texture_filter, kFilterCapsNames) + "; VertexTextureFilterCaps " +
+      MaskText(c.vertex_texture_filter, kFilterCapsNames)
+  );
   return lines;
 }
+
+/* Clarification 14: the device's first GetAvailableTextureMem answer, with the caps:
+   "[d3d9] caps: GetAvailableTextureMem 1024 MB (1073741824 bytes), the first answer" */
+inline std::string
+TextureMemLine(uint64_t bytes) {
+  return "[d3d9] caps: GetAvailableTextureMem " + std::to_string(bytes >> 20) + " MB (" + std::to_string(bytes) +
+         " bytes), the first answer";
+}
+
+/* ---- Clarification 14: CheckDeviceMultiSampleType, one line per format ---- */
+
+constexpr unsigned kMultiSampleFormats = 64;
+constexpr uint64_t kSettleNs = 1'000'000'000ull; // a format's line after 1 s without a new answer
+
+/* The sample types in a mask of bits 0-16: "none, nonmaskable, 2, 4, 8 samples", runs as "9-16" */
+inline std::string
+SampleSetText(uint32_t mask) {
+  std::string s;
+  auto add = [&s](const std::string &part) {
+    if (!s.empty())
+      s += ", ";
+    s += part;
+  };
+  if (mask & 1u)
+    add("none");
+  if (mask & 2u)
+    add("nonmaskable");
+  for (unsigned n = 2; n <= 16; n++) {
+    if (!(mask & (1u << n)))
+      continue;
+    unsigned last = n;
+    while (last + 1 <= 16 && (mask & (1u << (last + 1))))
+      last++;
+    add(last - n >= 2 ? std::to_string(n) + "-" + std::to_string(last)
+                      : std::to_string(n) + (last > n ? ", " + std::to_string(last) : std::string()));
+    n = last;
+  }
+  return s.empty() ? s : s + ((mask & ~3u) ? " samples" : "");
+}
+
+/* "[d3d9] IDirect3D9::CheckDeviceMultiSampleType format X8R8G8B8: D3D_OK for none, nonmaskable, 2,
+   4, 8 samples; D3DERR_NOTAVAILABLE for 3, 5-7, 9-16 samples; D3DERR_INVALIDCALL for some" */
+inline std::string
+MultiSampleLine(uint32_t format, uint32_t ok, uint32_t refused, bool invalid) {
+  std::string line = "[d3d9] IDirect3D9::CheckDeviceMultiSampleType format " + d9fail::FormatName(format) + ":";
+  const char *separator = " ";
+  if (ok) {
+    line += separator + std::string("D3D_OK for ") + SampleSetText(ok);
+    separator = "; ";
+  }
+  if (refused) {
+    line += separator + std::string("D3DERR_NOTAVAILABLE for ") + SampleSetText(refused);
+    separator = "; ";
+  }
+  if (invalid)
+    line += separator + std::string("D3DERR_INVALIDCALL for some (a type past 16 or a bad format)");
+  return line;
+}
+
+class MultiSampleLog {
+public:
+  /* An answer of CheckDeviceMultiSampleType(format, type); `now_ns` never 0. */
+  void
+  take(uint32_t format, uint32_t type, int32_t hr, uint64_t now_ns) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Entry *e = find(format);
+    if (!e) {
+      if (entries_.size() >= kMultiSampleFormats)
+        return;
+      entries_.push_back(Entry{format});
+      e = &entries_.back();
+    }
+    const bool in_mask = type <= 16;
+    bool changed = false;
+    if (uint32_t(hr) == 0x8876086Cu || !in_mask) { // D3DERR_INVALIDCALL, or a type past the mask
+      changed = !e->invalid;
+      e->invalid = true;
+    } else if (hr < 0) {
+      changed = !(e->refused & (1u << type));
+      e->refused |= 1u << type;
+    } else {
+      changed = !(e->ok & (1u << type));
+      e->ok |= 1u << type;
+    }
+    if (changed) {
+      e->changed_ns = now_ns;
+      const uint64_t due = now_ns + kSettleNs, current = due_ns_.load(std::memory_order_relaxed);
+      if (current == 0 || due < current)
+        due_ns_.store(due, std::memory_order_relaxed);
+    }
+  }
+
+  /* The earliest time a line is due, 0 when none waits (one relaxed load, for Present). */
+  uint64_t
+  dueNs() const {
+    return due_ns_.load(std::memory_order_relaxed);
+  }
+
+  /* The lines of the formats whose answers grew and then settled for 1 s (the whole set each
+     time); the next due time after them. */
+  std::vector<std::string>
+  lines(uint64_t now_ns) {
+    std::vector<std::string> out;
+    std::lock_guard<std::mutex> lock(mutex_);
+    uint64_t next = 0;
+    for (Entry &e : entries_) {
+      const bool pending = e.ok != e.written_ok || e.refused != e.written_refused || e.invalid != e.written_invalid;
+      if (!pending)
+        continue;
+      if (now_ns >= e.changed_ns + kSettleNs) {
+        out.push_back(MultiSampleLine(e.format, e.ok, e.refused, e.invalid));
+        e.written_ok = e.ok;
+        e.written_refused = e.refused;
+        e.written_invalid = e.invalid;
+      } else if (next == 0 || e.changed_ns + kSettleNs < next) {
+        next = e.changed_ns + kSettleNs;
+      }
+    }
+    due_ns_.store(next, std::memory_order_relaxed);
+    return out;
+  }
+
+private:
+  struct Entry {
+    uint32_t format = 0;
+    uint32_t ok = 0, refused = 0;
+    bool invalid = false;
+    uint32_t written_ok = 0, written_refused = 0;
+    bool written_invalid = false;
+    uint64_t changed_ns = 0;
+  };
+
+  Entry *
+  find(uint32_t format) {
+    for (Entry &e : entries_)
+      if (e.format == format)
+        return &e;
+    return nullptr;
+  }
+
+  std::mutex mutex_;
+  std::vector<Entry> entries_;
+  std::atomic<uint64_t> due_ns_{0};
+};
+
+/* ---- Clarification 14: every distinct CheckDeviceFormat answer, OK too, once ---- */
+
+constexpr unsigned kFormatLines = 512;
+
+struct FormatKey {
+  uint32_t adapter = 0, device_type = 0, adapter_format = 0, usage = 0, rtype = 0, format = 0;
+  int32_t hr = 0;
+
+  bool
+  operator==(const FormatKey &o) const {
+    return adapter == o.adapter && device_type == o.device_type && adapter_format == o.adapter_format &&
+           usage == o.usage && rtype == o.rtype && format == o.format && hr == o.hr;
+  }
+};
+
+struct FormatKeyHash {
+  size_t
+  operator()(const FormatKey &k) const {
+    uint64_t h = 1469598103934665603ull; // FNV-1a over the fields
+    for (uint32_t v : {k.adapter, k.device_type, k.adapter_format, k.usage, k.rtype, k.format, uint32_t(k.hr)}) {
+      h ^= v;
+      h *= 1099511628211ull;
+    }
+    return size_t(h);
+  }
+};
+
+/* The line of one answer: "[d3d9] IDirect3D9::CheckDeviceFormat -> D3D_OK; usage ..., texture, ..." */
+inline std::string
+FormatAnswerLine(const FormatKey &k) {
+  return "[d3d9] " +
+         AnswerText(
+             "IDirect3D9::CheckDeviceFormat", k.hr,
+             FormatCheckArgs(k.adapter, k.device_type, k.adapter_format, k.usage, k.rtype, k.format)
+         );
+}
+
+class FormatAnswerLog {
+public:
+  /* true: the answer's first time and room left, write its line; false: seen before, or (past
+     kFormatLines) counted, with the count line every 10 s while new ones come */
+  bool
+  take(const FormatKey &k, uint64_t now_ns) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (seen_.count(k))
+      return false;
+    if (seen_.size() < kFormatLines) {
+      seen_.insert(k);
+      return true;
+    }
+    if (unlogged_.size() < kCheckKeys && unlogged_.insert(k).second) {
+      more_++;
+      if (due_ns_.load(std::memory_order_relaxed) == 0)
+        due_ns_.store(now_ns + kPeriodNs, std::memory_order_relaxed);
+    }
+    return false;
+  }
+
+  uint64_t
+  dueNs() const {
+    return due_ns_.load(std::memory_order_relaxed);
+  }
+
+  /* "[d3d9] IDirect3D9::CheckDeviceFormat: <n> more distinct answers past the 512 logged" */
+  std::string
+  countLine(uint64_t now_ns) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const uint64_t due = due_ns_.load(std::memory_order_relaxed);
+    if (due == 0 || now_ns < due)
+      return std::string();
+    std::string line = "[d3d9] IDirect3D9::CheckDeviceFormat: " + std::to_string(more_) +
+                       (more_ == 1 ? " more distinct answer" : " more distinct answers") + " past the " +
+                       std::to_string(kFormatLines) + " logged";
+    more_ = 0;
+    due_ns_.store(0, std::memory_order_relaxed);
+    return line;
+  }
+
+private:
+  std::mutex mutex_;
+  std::unordered_set<FormatKey, FormatKeyHash> seen_, unlogged_;
+  uint64_t more_ = 0;
+  std::atomic<uint64_t> due_ns_{0};
+};
 
 /* The order of the summary: shader versions from the highest down, a vertex shader before the
    pixel shader of the same version; words that aren't a version after them, then "other". */

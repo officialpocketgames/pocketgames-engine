@@ -3965,7 +3965,13 @@ static BOOL is_alert_tid_valid( HANDLE tid )
     unsigned int block_idx;
 
     handle_to_index( tid, &block_idx );
+#ifdef WINE_IOS
+    /* MYIOSDECK (spec 16 N1): block 4096 is past the array (upstream's test lets it through);
+     * ids are never reused here (spec 16 H1), so a long session can get there */
+    return block_idx < ARRAY_SIZE(tid_alert_blocks);
+#else
     return block_idx <= ARRAY_SIZE(tid_alert_blocks);
+#endif
 }
 
 static union tid_alert_entry *get_tid_alert_entry( HANDLE tid )
@@ -3973,7 +3979,11 @@ static union tid_alert_entry *get_tid_alert_entry( HANDLE tid )
     unsigned int block_idx, idx = handle_to_index( tid, &block_idx );
     union tid_alert_entry *entry;
 
+#ifdef WINE_IOS
+    if (block_idx >= ARRAY_SIZE(tid_alert_blocks))   /* MYIOSDECK (spec 16 N1): see is_alert_tid_valid */
+#else
     if (block_idx > ARRAY_SIZE(tid_alert_blocks))
+#endif
     {
         FIXME( "tid %p is too high\n", tid );
         return NULL;
@@ -4115,12 +4125,29 @@ NTSTATUS WINAPI NtAlertMultipleThreadByThreadId( HANDLE *tids, ULONG count, void
     TRACE( "%p %d %p %p\n", tids, (int)count, unk1, unk2 );
 
     if (unk1 || unk2) FIXME( "unk1 %p, unk2 %p.\n", unk1, unk2 );
+#ifdef WINE_IOS
+    /* MYIOSDECK (spec 16 N1): every valid id is alerted even when one is not (one bad id used
+     * to stop the whole batch, so RtlWakeAddressAll left valid waiters asleep); the first error
+     * is returned */
+    {
+        NTSTATUS ret = STATUS_SUCCESS, status;
+
+        for (i = 0; i < count; ++i)
+        {
+            if (!is_alert_tid_valid( tids[i] )) status = STATUS_INVALID_CID;
+            else status = NtAlertThreadByThreadId( tids[i] );
+            if (status && !ret) ret = status;
+        }
+        return ret;
+    }
+#else
     for (i = 0; i < count; ++i)
     {
         if (!is_alert_tid_valid( tids[i] )) return STATUS_INVALID_CID;
     }
     for (i = 0; i < count; ++i) NtAlertThreadByThreadId( tids[i] );
     return STATUS_SUCCESS;
+#endif
 }
 
 

@@ -225,8 +225,29 @@ static void test_walk(void)
     CHECK( n == 1 && out[0] == 0x5000 );
 }
 
+/* item 14: the exception syndrome says whether the stall is a fault loop */
+static void test_esr_class(void)
+{
+    /* a translation fault on a load from EL0 (EC 0x24, ISS DFSC 0x07): build 109's NULL queue */
+    CHECK( !strcmp( ios_wd_esr_class( 0x92000007u ), "data abort (lower EL)" ) );
+    CHECK( ios_wd_esr_is_fault( 0x92000007u ) );
+    CHECK( ios_wd_esr_is_fault( 0x96000045u ) );                   /* EC 0x25 */
+    CHECK( ios_wd_esr_is_fault( 0x82000006u ) );                   /* EC 0x20 instruction abort */
+    CHECK( ios_wd_esr_is_fault( 0xf2000001u ) );                   /* EC 0x3c brk */
+    CHECK( ios_wd_esr_is_fault( 0x8a000000u ) );                   /* EC 0x22 pc alignment */
+    /* a system call: the thread is waiting in the kernel, not faulting */
+    CHECK( !strcmp( ios_wd_esr_class( 0x56000080u ), "system call" ) );
+    CHECK( !ios_wd_esr_is_fault( 0x56000080u ) );
+    /* none yet, and a class without a name */
+    CHECK( !strcmp( ios_wd_esr_class( 0 ), "unknown reason" ) );
+    CHECK( !ios_wd_esr_is_fault( 0 ) );
+    CHECK( ios_wd_esr_class( 0x04000000u ) == NULL );              /* EC 0x01 (WFI/WFE) */
+    CHECK( !ios_wd_esr_is_fault( 0x04000000u ) );
+}
+
 int main(void)
 {
+    test_esr_class();
     test_turning_loop_is_quiet();
     test_stall_once_then_resumed();
     test_no_request_no_stall();
