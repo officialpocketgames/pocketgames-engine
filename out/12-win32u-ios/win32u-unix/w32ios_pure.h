@@ -84,6 +84,44 @@ const char *w32ios_foreground_reason_name( const char *set, int mouse, int inter
  * (winstation_init): the calling thread has no desktop and the process hasn't been connected. */
 int w32ios_desktop_connect_due( int has_desktop, int connected );
 
+/* Item 17: the answers a program gets about the screen's size or DPI, logged per process. */
+enum w32ios_screen_call
+{
+    W32IOS_SCREEN_METRICS,          /* GetSystemMetrics(SM_CX/CYSCREEN) */
+    W32IOS_SCREEN_VIRTUAL,          /* GetSystemMetrics(SM_CX/CYVIRTUALSCREEN) */
+    W32IOS_SCREEN_MONITOR,          /* GetMonitorInfo rcMonitor */
+    W32IOS_SCREEN_WORK,             /* GetMonitorInfo rcWork */
+    W32IOS_SCREEN_MODE_CURRENT,     /* EnumDisplaySettings(ENUM_CURRENT_SETTINGS) */
+    W32IOS_SCREEN_MODE_REGISTRY,    /* EnumDisplaySettings(ENUM_REGISTRY_SETTINGS) */
+    W32IOS_SCREEN_MODE_LIST,        /* EnumDisplaySettings(index): only the first answer */
+    W32IOS_SCREEN_CAPS_RES,         /* GetDeviceCaps(HORZRES/VERTRES) of a display DC */
+    W32IOS_SCREEN_CAPS_DESKTOP,     /* GetDeviceCaps(DESKTOPHORZRES/DESKTOPVERTRES) */
+    W32IOS_SCREEN_CAPS_DPI,         /* GetDeviceCaps(LOGPIXELSX/LOGPIXELSY) */
+    W32IOS_SCREEN_DPI_SYSTEM,       /* GetDpiForSystem (NtUserGetSystemDpiForProcess) */
+    W32IOS_SCREEN_DPI_MONITOR,      /* GetDpiForMonitor */
+    W32IOS_SCREEN_DESKTOP_RECT,     /* the desktop window's rectangle */
+    W32IOS_SCREEN_CALLS
+};
+const char *w32ios_screen_call_name( enum w32ios_screen_call call );
+/* the DPI calls are compared with 96 x 96, the others with the virtual monitor */
+int w32ios_screen_call_is_dpi( enum w32ios_screen_call call );
+
+struct w32ios_screen_log
+{
+    uint32_t seen;                       /* calls answered at least once */
+    int      last_w[W32IOS_SCREEN_CALLS], last_h[W32IOS_SCREEN_CALLS];
+};
+/* Whether to log an answer w x h: the call's first answer in the process; after that one that
+ * differs from ref (the virtual monitor, or 96 x 96 for a DPI call) and from the last one logged
+ * for the call. The mode list logs its first answer only. */
+int w32ios_screen_log_due( struct w32ios_screen_log *log, enum w32ios_screen_call call, int w, int h,
+                           int ref_w, int ref_h );
+
+/* GetSystemMetrics / GetDeviceCaps indexes that item 17 logs: the call, the index of the other
+ * dimension (*partner) and whether the asked one is the height. -1 for any other index. */
+int w32ios_metric_call( int index, int *partner, int *is_height );
+int w32ios_caps_call( int cap, int *partner, int *is_height );
+
 /* B1: the allocation ceiling of a thread. A WoW64 thread gets the guest ceiling OR 0x7fffffff;
  * every other thread 0. */
 uint64_t w32ios_ceiling( int wow64, uint64_t highest_user_address );

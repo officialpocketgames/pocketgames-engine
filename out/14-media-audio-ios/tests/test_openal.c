@@ -58,14 +58,35 @@ static void f_alSourcePlay( ALuint id ) { plays++; }
 /* EAX (round 6 item 10) */
 static const void *eax_guid, *eax_value;
 static ALuint eax_property, eax_source, eax_size;
+static uint8_t eax_set_bytes[256];   /* what the last EAXSet passed to "OpenAL Soft" */
 static ALenum f_EAXSet( const void *g, ALuint property, ALuint source, ALvoid *value, ALuint size )
 {
     eax_guid = g; eax_property = property; eax_source = source; eax_value = value; eax_size = size;
+    if (value) memcpy( eax_set_bytes, value, size < sizeof(eax_set_bytes) ? size : sizeof(eax_set_bytes) );
     return 0;
 }
+/* item 12: the effect a slot reports for LOADEFFECT (reverb, or none) */
+static const uint8_t reverb_guid[16] = { 0x8f, 0x5c, 0xf9, 0x0c, 0xcc, 0xa3, 0x49, 0x48,
+                                         0xb0, 0xb6, 0x83, 0x2e, 0xcc, 0x18, 0x22, 0xdf };
+static int slot_has_reverb = 1;
 static ALenum f_EAXGet( const void *g, ALuint property, ALuint source, ALvoid *value, ALuint size )
 {
+    if (property == 0x10002 && size == 16)   /* EAXFXSLOT_LOADEFFECT, asked by the wrapper */
+    {
+        if (slot_has_reverb) memcpy( value, reverb_guid, 16 );
+        else memset( value, 0, 16 );
+        return 0;
+    }
     eax_guid = g; eax_value = value; eax_size = size;
+    if (value && size == 128)   /* an EAX 5 source's ALLPARAMETERS in OpenAL Soft's layout */
+    {
+        int64_t direct = -1000;
+        float macro = 0.5f;
+        memset( value, 0x11, size );
+        memcpy( value, &direct, 8 );
+        memcpy( (uint8_t *)value + 120, &macro, 4 );
+        return 0;
+    }
     if (value && size >= 4) memcpy( value, "\x01\x02\x03\x04", 4 );
     return 0xa004;
 }
@@ -265,6 +286,10 @@ int main( void )
     CHECK( !strcmp( buf, "ALC_ENUMERATE_ALL_EXT ALC_SOFT_pause_device" ) );
     C64( alGetString, AL_EXTENSIONS, P(buf), sizeof(buf), 0, 0 );
     CHECK( !strcmp( buf, "AL_EXT_FLOAT32 EAX2.0 EAX5.0 AL_SOFT_source_latency" ) );
+    /* round 6 item 12: the answer the program got, once per context */
+    C64( alGetString, AL_EXTENSIONS, P(buf), sizeof(buf), 0, 0 );
+    CHECK_INT( test_log_count( "[openal] alGetString(AL_EXTENSIONS) in context 0x" ), 1 );
+    CHECK_INT( test_log_count( "-> \"AL_EXT_FLOAT32 EAX2.0 EAX5.0 AL_SOFT_source_latency\"" ), 1 );
     CHECK_INT( C64( alcIsExtensionPresent, dev, P("ALC_EXT_CAPTURE"), 0, 0, 0 ), ALC_FALSE );
     CHECK_INT( C64( alcIsExtensionPresent, dev, P("ALC_SOFT_pause_device"), 0, 0, 0 ), ALC_TRUE );
     memset( buf, 'z', sizeof(buf) );
@@ -354,6 +379,9 @@ int main( void )
         CHECK_INT( C64( EAXSet, P(guid), 3, 9, P(&value), 4 ), 0 );
         CHECK_INT( test_log_count( "[openal] EAX from OpenAL Soft's alGetProcAddress: EAXSet, EAXGet" ), 1 );
         CHECK_INT( proc_lookups, 4 );                     /* looked once */
+        /* round 6 item 12: the call, with the GUID as Windows prints it */
+        CHECK_INT( test_log_count( "[openal] EAXSet({04030201-0605-0807-090a-0b0c0d0e0f10}, property 0x3, source 9, "
+                                   "size 4) -> 0" ), 1 );
         CHECK( eax_guid == guid && eax_value == &value );
         CHECK_INT( eax_property, 3 );
         CHECK_INT( eax_source, 9 );
@@ -367,6 +395,89 @@ int main( void )
             CHECK_MEM( v, "\x01\x02\x03\x04", 4 );
         }
         test_leave_window();
+        CHECK_INT( test_log_count( "[openal] EAXGet({04030201-0605-0807-090a-0b0c0d0e0f10}, property 0x1, source 0, "
+                                   "size 4) -> 0xa004" ), 1 );
+        /* a known set by name, with the value's Windows and OpenAL Soft sizes (a long: 4 / 8) */
+        {
+            static const uint8_t slot0[16] = { 0x0f, 0x59, 0xf9, 0x91, 0x88, 0xc3, 0x7a, 0x40,
+                                               0x84, 0xb0, 0x1b, 0xae, 0x0e, 0xf7, 0x1a, 0xbc };
+            int32_t volume = -500;
+
+            C64( EAXSet, P(slot0), 0x10003, 0, P(&volume), 4 );
+            CHECK_INT( test_log_count( "[openal] EAXSet(EAXPROPERTYID_EAX50_FXSlot0, property 0x10003, source 0, "
+                                       "size 4) -> 0; value 4 bytes on Windows, 8 in OpenAL Soft (translated)" ), 1 );
+            /* item 12's fix: it reaches OpenAL Soft at its size, the long sign-extended */
+            {
+                int64_t v;
+                CHECK_INT( eax_size, 8 );
+                memcpy( &v, eax_set_bytes, 8 );
+                CHECK_INT( v, -500 );
+            }
+        }
+
+        /* round 6 item 12: Windows-sized values reach OpenAL Soft at its sizes */
+        {
+            static const uint8_t slot0[16] = { 0x0f, 0x59, 0xf9, 0x91, 0x88, 0xc3, 0x7a, 0x40,
+                                               0x84, 0xb0, 0x1b, 0xae, 0x0e, 0xf7, 0x1a, 0xbc };
+            static const uint8_t src5[16] = { 0xf0, 0x82, 0xdf, 0x5e, 0xa7, 0x24, 0x38, 0x4f,
+                                              0x8e, 0x64, 0x2f, 0x09, 0xca, 0x05, 0xde, 0xe1 };
+            uint8_t fxslot[36], buf[96];
+            int32_t lvol = -300, lock = 1, occ = -200, room = -1200;
+            uint32_t flags = 1;
+            float lf = 0.25f;
+            int64_t n;
+            uint64_t un;
+            int32_t w;
+            float f;
+
+            /* EAXFXSLOT_ALLPARAMETERS, EAX50FXSLOTPROPERTIES: 36 -> 56 */
+            memcpy( fxslot, reverb_guid, 16 );
+            memcpy( fxslot + 16, &lvol, 4 );
+            memcpy( fxslot + 20, &lock, 4 );
+            memcpy( fxslot + 24, &flags, 4 );
+            memcpy( fxslot + 28, &occ, 4 );
+            memcpy( fxslot + 32, &lf, 4 );
+            CHECK_INT( C64( EAXSet, P(slot0), 0x10001, 0, P(fxslot), 36 ), 0 );
+            CHECK_INT( eax_size, 56 );
+            CHECK_MEM( eax_set_bytes, reverb_guid, 16 );
+            memcpy( &n, eax_set_bytes + 16, 8 ); CHECK_INT( n, -300 );
+            memcpy( &n, eax_set_bytes + 24, 8 ); CHECK_INT( n, 1 );
+            memcpy( &un, eax_set_bytes + 32, 8 ); CHECK_INT( un, 1 );
+            memcpy( &n, eax_set_bytes + 40, 8 ); CHECK_INT( n, -200 );
+            memcpy( &f, eax_set_bytes + 48, 4 ); CHECK_NEAR( f, 0.25, 0 );
+            /* the deferred flag kept */
+            CHECK_INT( C64( EAXSet, P(slot0), 0x80010001u, 0, P(fxslot), 36 ), 0 );
+            CHECK_INT( eax_property, 0x80010001u );
+            CHECK_INT( eax_size, 56 );
+
+            /* the slot's effect (reverb): EAXREVERB_ROOM is a long, 4 -> 8 */
+            CHECK_INT( C64( EAXSet, P(slot0), 5, 0, P(&room), 4 ), 0 );
+            CHECK_INT( eax_size, 8 );
+            memcpy( &n, eax_set_bytes, 8 ); CHECK_INT( n, -1200 );
+            CHECK_INT( test_log_count( "EAXSet(EAXPROPERTYID_EAX50_FXSlot0 with EAX_REVERB_EFFECT, property 0x5" ), 1 );
+            /* an effect it can't name: as given */
+            slot_has_reverb = 0;
+            CHECK_INT( C64( EAXSet, P(slot0), 5, 0, P(&room), 4 ), 0 );
+            CHECK_INT( eax_size, 4 );
+            slot_has_reverb = 1;
+            /* smaller than the Windows value: as given (OpenAL Soft answers) */
+            CHECK_INT( C64( EAXSet, P(slot0), 0x10001, 0, P(fxslot), 20 ), 0 );
+            CHECK_INT( eax_size, 20 );
+
+            /* EAXGet of an EAX 5 source's ALLPARAMETERS (76 on Windows): OpenAL Soft gets 128,
+             * the caller 76 bytes and not one more */
+            memset( buf, 0xaa, sizeof(buf) );
+            CHECK_INT( C64( EAXGet, P(src5), 1, 7, P(buf), 76 ), 0 );
+            CHECK_INT( eax_size, 128 );
+            memcpy( &w, buf, 4 ); CHECK_INT( w, -1000 );
+            memcpy( &f, buf + 72, 4 ); CHECK_NEAR( f, 0.5, 0 );   /* flMacroFXFactor, last */
+            CHECK( buf[76] == 0xaa && buf[95] == 0xaa );
+            /* a buffer bigger than the value: still only the value's 76 bytes written */
+            memset( buf, 0xaa, sizeof(buf) );
+            CHECK_INT( C64( EAXGet, P(src5), 1, 7, P(buf), 96 ), 0 );
+            CHECK_INT( eax_size, 128 );
+            CHECK( buf[76] == 0xaa );
+        }
         CHECK_INT( proc_lookups, 4 );
         CHECK_INT( test_log_count( "[openal] EAX " ), 1 );
         /* the PE side's GetProcAddress answers: EAXSet kept, the missing buffer mode dropped */

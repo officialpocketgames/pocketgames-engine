@@ -139,6 +139,10 @@ $cxx $flags -I"$src/d3d11" -o "$build/test_fault_log" "$here/test_fault_log.cpp"
 # Spec 05 item 96: the display-settings call lines, their limit, nesting and DXMT's own calls.
 $cxx $flags -pthread $native_flags -I"$src/dxgi" -I"$src/d3d11" -I"$src/util" -o "$build/test_display_log" \
   "$here/test_display_log.cpp"
+# Spec 05 item 99: where a size comes from: the desktop, mode-list, swap chain, large-target and
+# layer-read lines, the largest swap chain, once per size, the calling module.
+$cxx $flags -pthread $native_flags -I"$src/dxgi" -I"$src/d3d11" -I"$src/dxmt" -I"$src/util" \
+  -o "$build/test_display_size_log" "$here/test_display_size_log.cpp"
 # Spec 05 item 95: the device numbers, the miss, handle and feature lines, the once-per-kind limits.
 $cxx $flags -pthread $native_flags -I"$src/d3d11" -I"$src/util" -o "$build/test_d3d11_device_log" \
   "$here/test_d3d11_device_log.cpp"
@@ -237,6 +241,7 @@ sh "$here/check-ios-sources-mach-ports.sh" "$src/winemetal/unix" || status=1
 "$build/test_d3d11_call_stats" || status=1
 "$build/test_d3d11_device_log" || status=1
 "$build/test_display_log" || status=1
+"$build/test_display_size_log" || status=1
 "$build/test_fault_log" || status=1
 "$build/test_d3d11_call_list" || status=1
 sh "$here/check-d3d11-call-sites.sh" "$src/d3d11" || status=1

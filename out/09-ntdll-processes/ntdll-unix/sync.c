@@ -1441,6 +1441,9 @@ NTSTATUS WINAPI NtOpenSemaphore( HANDLE *handle, ACCESS_MASK access, const OBJEC
         *handle = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
+#ifdef WINE_IOS
+    ios_log_named_object( "NtOpenSemaphore", attr, ret, FALSE );   /* MYIOSDECK: which name failed */
+#endif
     return ret;
 }
 
@@ -1551,6 +1554,9 @@ NTSTATUS WINAPI NtCreateEvent( HANDLE *handle, ACCESS_MASK access, const OBJECT_
     SERVER_END_REQ;
 
     free( objattr );
+#ifdef WINE_IOS
+    ios_log_named_object( "NtCreateEvent", attr, ret, TRUE );   /* MYIOSDECK: a named event made */
+#endif
     return ret;
 }
 
@@ -1578,6 +1584,9 @@ NTSTATUS WINAPI NtOpenEvent( HANDLE *handle, ACCESS_MASK access, const OBJECT_AT
         *handle = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
+#ifdef WINE_IOS
+    ios_log_named_object( "NtOpenEvent", attr, ret, FALSE );   /* MYIOSDECK: which name failed */
+#endif
     return ret;
 }
 
@@ -1775,6 +1784,9 @@ NTSTATUS WINAPI NtOpenMutant( HANDLE *handle, ACCESS_MASK access, const OBJECT_A
         *handle = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
+#ifdef WINE_IOS
+    ios_log_named_object( "NtOpenMutant", attr, ret, FALSE );   /* MYIOSDECK: which name failed */
+#endif
     return ret;
 }
 
@@ -3553,6 +3565,9 @@ NTSTATUS WINAPI NtCreateSection( HANDLE *handle, ACCESS_MASK access, const OBJEC
     SERVER_END_REQ;
 
     free( objattr );
+#ifdef WINE_IOS
+    ios_log_named_object( "NtCreateSection", attr, ret, TRUE );   /* MYIOSDECK: a named section made */
+#endif
     return ret;
 }
 
@@ -3590,6 +3605,9 @@ NTSTATUS WINAPI NtOpenSection( HANDLE *handle, ACCESS_MASK access, const OBJECT_
         *handle = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
+#ifdef WINE_IOS
+    ios_log_named_object( "NtOpenSection", attr, ret, FALSE );   /* MYIOSDECK: which name failed */
+#endif
     return ret;
 }
 

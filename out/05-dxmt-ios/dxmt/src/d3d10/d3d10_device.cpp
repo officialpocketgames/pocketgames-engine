@@ -1,3 +1,5 @@
+// Changed for MYIOSDECK (spec 05 item 99: CreateTexture2D keeps the program's return address for
+// the large-target line). Upstream: DXMT a3a6e8f, MIT (see LICENSE).
 #include "d3d10_device.hpp"
 #include "d3d10_input_layout.hpp"
 #include "d3d10_buffer.hpp"
@@ -7,6 +9,7 @@
 #include "d3d10_texture.hpp"
 #include "../d3d11/d3d11_context.hpp"
 #include "../d3d11/d3d11_device.hpp"
+#include "../dxgi/dxgi_display_log.hpp" // MYIOSDECK spec 05 item 99
 
 namespace dxmt {
 
@@ -807,6 +810,7 @@ HRESULT STDMETHODCALLTYPE
 MTLD3D10Device::CreateTexture2D(
     const D3D10_TEXTURE2D_DESC *pDesc, const D3D10_SUBRESOURCE_DATA *pInitialData, ID3D10Texture2D **ppTexture2D
 ) {
+  dxgilog::OuterCaller outer_caller(__builtin_return_address(0)); // MYIOSDECK spec 05 item 99
   InitReturnPtr(ppTexture2D);
 
   if (pDesc == nullptr)

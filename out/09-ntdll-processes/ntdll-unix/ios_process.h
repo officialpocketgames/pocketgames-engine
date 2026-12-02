@@ -163,6 +163,7 @@ struct ios_proc
     DWORD                      session_tid;
     BOOL                       session_lost;
     int                        end_reported;  /* item 14: wine_launched_process_did_exit ran for it */
+    unsigned int               object_lines;  /* "[obj]" lines written (ios_log_named_object) */
 };
 
 /* ---- interfaces/wine_unix_contract.h, the names this library shares with the app ---- */
@@ -313,6 +314,8 @@ extern void ios_killed_at_boundary(void);
 extern void ios_lock_init_ntdll(void);
 extern void ios_files_lookup( const UNICODE_STRING *nt_name, NTSTATUS status, int api, ULONG64 start_us );
 extern ULONG64 ios_files_clock_us(void);   /* round 8 (12) */
+/* the named objects a program asks for (sync.c's open and create calls) */
+extern void ios_log_named_object( const char *api, const OBJECT_ATTRIBUTES *attr, NTSTATUS status, BOOL is_create );
 extern void ios_files_thread_gone(void);
 /* C3: the calling thread is the one that booted its pseudo-process */
 extern void ios_proc_set_main_thread( struct ios_proc *proc );

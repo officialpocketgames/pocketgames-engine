@@ -18,6 +18,7 @@
 #include "load_drawable_guard.h"
 #include "format_check_log.h"
 #include "blitter_link_log.h"
+#include "reader_allocator_flags.h"
 
 /* nsi_fallback.h's pending requests work on a fake OVERLAPPED and fake events */
 struct fake_event
@@ -957,6 +958,67 @@ static void test_blitter_link_log(void)
     CHECK( !strcmp( text, "[wined3d] blitter program for fixup P8 failed to link: link invalid\n" ) );
 }
 
+/* ---- mfreadwrite: the source reader's allocator flags (A28) ---- */
+
+static void test_reader_allocator_flags(void)
+{
+    struct reader_allocator_flags none = reader_allocator_flags_make( 0, 0, 0, 0, 0, 0 ), r, t, f, at_set;
+    char line[512];
+
+    /* one store: without mutex wins over keyed mutex; a 0 value is set but not shared */
+    f = reader_allocator_flags_make( 1, 1, 1, 1, 0, 0 );
+    CHECK( f.share_set && f.share == READER_SHARE_NOMUTEX && !f.bind_set );
+    f = reader_allocator_flags_make( 1, 1, 0, 0, 1, 8 );
+    CHECK( f.share == READER_SHARE_MUTEX && f.bind_set && f.bind == 8 );
+    f = reader_allocator_flags_make( 0, 0, 1, 0, 0, 0 );
+    CHECK( f.share_set && f.share == READER_SHARE_NONE );
+    CHECK( !none.share_set && none.share == READER_SHARE_NONE && !none.bind_set );
+
+    /* the program set the sharing attribute after SetCurrentMediaType: at SetCurrentMediaType the
+     * allocator is made unshared; before the first sample the reader asks for shared, so the
+     * allocator differs and is rebuilt */
+    at_set = reader_allocator_flags_resolve( &none, &none );
+    r = reader_allocator_flags_make( 0, 0, 1, 1, 1, 8 );
+    t = reader_allocator_flags_make( 0, 0, 1, 1, 1, 8 );      /* the reader copied them to the transform */
+    f = reader_allocator_flags_resolve( &r, &t );
+    CHECK( f.share == READER_SHARE_NOMUTEX && f.bind_set && f.bind == 8 );
+    CHECK( reader_allocator_flags_differ( &f, &at_set ) );
+    /* set only on the transform's output stream attributes: taken from there */
+    t = reader_allocator_flags_make( 0, 0, 1, 1, 1, 8 );
+    f = reader_allocator_flags_resolve( &none, &t );
+    CHECK( f.share == READER_SHARE_NOMUTEX && f.bind == 8 );
+    /* the reader's own attribute wins over the transform's, each flag on its own */
+    r = reader_allocator_flags_make( 1, 1, 0, 0, 0, 0 );
+    f = reader_allocator_flags_resolve( &r, &t );
+    CHECK( f.share == READER_SHARE_MUTEX && f.bind_set && f.bind == 8 );
+    r = reader_allocator_flags_make( 0, 0, 1, 0, 1, 0x28 );   /* set to 0 on the reader: not shared */
+    f = reader_allocator_flags_resolve( &r, &t );
+    CHECK( f.share == READER_SHARE_NONE && f.bind == 0x28 );
+    /* nothing asked anywhere: as before (unshared, the allocator's default bind flags) and no rebuild */
+    f = reader_allocator_flags_resolve( &none, &none );
+    CHECK( f.share == READER_SHARE_NONE && !f.bind_set );
+    CHECK( !reader_allocator_flags_differ( &f, &at_set ) );
+    /* the same textures from the same effective flags; bind 0 set differs from bind unset */
+    r = reader_allocator_flags_make( 0, 0, 1, 0, 0, 0 );
+    CHECK( !reader_allocator_flags_differ( &r, &none ) );
+    r = reader_allocator_flags_make( 0, 0, 0, 0, 1, 0 );
+    CHECK( reader_allocator_flags_differ( &r, &none ) );
+    t = reader_allocator_flags_make( 0, 0, 0, 0, 1, 8 );
+    f = reader_allocator_flags_make( 0, 0, 0, 0, 1, 0x28 );
+    CHECK( reader_allocator_flags_differ( &t, &f ) );
+
+    /* the log line */
+    r = reader_allocator_flags_make( 0, 0, 1, 1, 1, 8 );
+    t = reader_allocator_flags_make( 1, 1, 0, 0, 0, 0 );
+    f = reader_allocator_flags_resolve( &r, &t );
+    reader_allocator_log_line( line, sizeof(line), &none, &r, &t, &f, 1 );
+    CHECK( !strcmp( line, "[mfreadwrite] reader allocator: shared 0 bind - (reader at SetCurrentMediaType) / "
+                    "shared nomutex bind 0x8 (reader) / shared 1 bind - (transform); uses shared nomutex bind 0x8, rebuilt\n" ) );
+    reader_allocator_log_line( line, sizeof(line), &none, &none, &none, &none, 0 );
+    CHECK( !strcmp( line, "[mfreadwrite] reader allocator: shared 0 bind - (reader at SetCurrentMediaType) / "
+                    "shared 0 bind - (reader) / shared 0 bind - (transform); uses shared 0 bind -\n" ) );
+}
+
 int main(void)
 {
     test_tick();
@@ -973,6 +1035,7 @@ int main(void)
     test_load_drawable_guard();
     test_format_check_log();
     test_blitter_link_log();
+    test_reader_allocator_flags();
     if (failures)
     {
         fprintf( stderr, "test_part_a: %d failure(s)\n", failures );

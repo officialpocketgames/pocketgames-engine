@@ -43,6 +43,34 @@ char *ios_format_syscall_fault( char *buf, size_t len, unsigned int serial, cons
     return buf;
 }
 
+/* ---------- named objects ---------- */
+
+int ios_obj_names_enabled( const char *value )
+{
+    return value && !strcmp( value, "1" );
+}
+
+char *ios_format_named_object( char *buf, size_t len, const char *api, const char *root, const char *name,
+                               unsigned int status )
+{
+    char full[4 * IOS_OBJECT_NAME_MAX + 8];
+    const unsigned char *p;
+    size_t bytes = 0, chars = 0;
+
+    if (!len) return buf;
+    snprintf( full, sizeof(full), "%s%s%s", root ? root : "", root && *root && name && *name ? "\\" : "",
+              name ? name : "" );
+    for (p = (const unsigned char *)full; p[bytes]; bytes++)
+    {
+        if ((p[bytes] & 0xc0) == 0x80) continue;
+        if (chars == IOS_OBJECT_NAME_MAX) break;
+        chars++;
+    }
+    snprintf( buf, len, "[obj] %s %.*s%s -> %#x", api ? api : "", (int)bytes, full, p[bytes] ? "\xe2\x80\xa6" : "",
+              status );
+    return buf;
+}
+
 /* ---------- item 3 ---------- */
 
 int ios_lookup_top3( const struct ios_lookup_stats *stats, int top[3] )

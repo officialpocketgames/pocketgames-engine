@@ -358,6 +358,50 @@ void ios_files_lookup( const UNICODE_STRING *nt_name, NTSTATUS status, int api, 
     }
 }
 
+/***********************************************************************
+ *           ios_log_named_object
+ *
+ * The named objects a program asks for (with app spec 36 clarification 41 step 2; test builds
+ * only: on with PG_OBJ_NAMES=1, off when it is unset, whatever PG_QUIET says): a failed
+ * NtOpenEvent, NtOpenSection, NtOpenMutant or NtOpenSemaphore, or a successful named
+ * NtCreateSection or NtCreateEvent of the calling program, one line each:
+ * "[obj] <api> <root directory's name>\<name> -> <status>". At most 32 lines per process.
+ */
+void ios_log_named_object( const char *api, const OBJECT_ATTRIBUTES *attr, NTSTATUS status, BOOL is_create )
+{
+    static int enabled = -1;   /* PG_OBJ_NAMES, read once: the app sets it before the boot */
+    struct ios_proc *proc = ios_proc_current();
+    char name[4 * IOS_OBJECT_NAME_MAX + 4], root[4 * IOS_OBJECT_NAME_MAX + 4], line[10 * IOS_OBJECT_NAME_MAX];
+    int len;
+
+    if (enabled < 0) enabled = ios_obj_names_enabled( getenv( "PG_OBJ_NAMES" ));
+    if (!enabled || !proc || !attr || !attr->ObjectName || !attr->ObjectName->Buffer || !attr->ObjectName->Length)
+        return;
+    if (is_create ? (status != STATUS_SUCCESS && status != STATUS_OBJECT_NAME_EXISTS) : !status) return;
+    if (__atomic_add_fetch( &proc->object_lines, 1, __ATOMIC_RELAXED ) > IOS_OBJECT_LINES) return;
+
+    len = ntdll_wcstoumbs( attr->ObjectName->Buffer, min( attr->ObjectName->Length / sizeof(WCHAR), IOS_OBJECT_NAME_MAX + 1 ),
+                           name, sizeof(name) - 1, FALSE );
+    name[len > 0 ? len : 0] = 0;
+    root[0] = 0;
+    if (attr->RootDirectory)
+    {
+        /* the root directory's own name (\Sessions\1\BaseNamedObjects for kernelbase's) */
+        char buffer[sizeof(OBJECT_NAME_INFORMATION) + (IOS_OBJECT_NAME_MAX + 1) * sizeof(WCHAR)];
+        OBJECT_NAME_INFORMATION *info = (OBJECT_NAME_INFORMATION *)buffer;
+        ULONG ret_len;
+
+        if (!NtQueryObject( attr->RootDirectory, ObjectNameInformation, info, sizeof(buffer), &ret_len ) &&
+            info->Name.Buffer && info->Name.Length)
+        {
+            len = ntdll_wcstoumbs( info->Name.Buffer, info->Name.Length / sizeof(WCHAR), root, sizeof(root) - 1, FALSE );
+            root[len > 0 ? len : 0] = 0;
+        }
+        else snprintf( root, sizeof(root), "(root %p)", attr->RootDirectory );
+    }
+    ios_log( "%s\n", ios_format_named_object( line, sizeof(line), api, root, name, (unsigned int)status ));
+}
+
 void ios_files_thread_gone(void)
 {
     free( lookup_stats );

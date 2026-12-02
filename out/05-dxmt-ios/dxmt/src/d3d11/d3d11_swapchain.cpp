@@ -4,6 +4,8 @@
 // Changed for MYIOSDECK (spec 06 round 4: the presents counted for the guest-memory line).
 // Changed for MYIOSDECK (spec 05 item 96: ResizeBuffers, ResizeBuffers1, SetFullscreenState and
 // ResizeTarget logged, the swap chain's own calls marked).
+// Changed for MYIOSDECK (spec 05 item 99: each swap chain's sizes and DPI at creation logged; the
+// largest swap chain kept for the large-target lines).
 // Also changed for MYIOSDECK (spec 05 round 19, item 88: rotation, background colour, source size
 // and restrict-to output answer instead of aborting; see d3d11_swapchain_state.hpp).
 // Also changed for MYIOSDECK (spec 06 round 2: the guest-memory line is checked at each Present).
@@ -233,6 +235,11 @@ public:
       dxgilog::InternalDisplayCall internal; // MYIOSDECK spec 05 item 96: DXMT's own call
       ResizeBuffers(0, desc_.Width, desc_.Height, DXGI_FORMAT_UNKNOWN, desc_.Flags);
     }
+    /* MYIOSDECK spec 05 item 99: its description's size and the buffers', what its thread sees */
+    dxgilog::NoteSwapChainCreated(
+        hWnd, pDesc->Width, pDesc->Height, backbuffer_desc_.Width, backbuffer_desc_.Height, desc_.BufferCount,
+        fullscreen_desc_.Windowed, [&] { return str::format(desc_.Format); }
+    );
     if (!fullscreen_desc_.Windowed)
       EnterFullscreenMode(nullptr);
   };
@@ -561,6 +568,8 @@ public:
       backbuffer_desc_.Width = desc_.Width;
       backbuffer_desc_.Height = desc_.Height;
     }
+    /* MYIOSDECK spec 05 item 99: the process's largest swap chain, for the large-target lines */
+    dxgilog::ProcessSwapChainExtent().note(backbuffer_desc_.Width, backbuffer_desc_.Height);
 
     ApplyLayerProps();
 

@@ -1,10 +1,14 @@
 // Changed for MYIOSDECK (spec 05 G1, G2). Upstream: DXMT a3a6e8f, MIT (see LICENSE).
+// Changed for MYIOSDECK (spec 05 item 99: CreateSwapChain and CreateSwapChainForHwnd logged, the
+// program's own description and the calling module).
 #include "com/com_pointer.hpp"
 #include "config/config.hpp"
 #include <atomic>
+#include "dxgi_display_log.hpp" // MYIOSDECK spec 05 item 99
 #include "dxgi_interfaces.h"
 #include "dxgi_object.hpp"
 #include "com/com_guid.hpp"
+#include "dxmt_names.hpp" // MYIOSDECK spec 05 item 99: DXGI_FORMAT's names
 #include "log/log.hpp"
 #include "util_string.hpp"
 #include "wsi_window.hpp"
@@ -14,6 +18,20 @@ namespace dxmt {
 
 Com<IMTLDXGIAdapter> CreateAdapter(WMT::Device Device,
                                    IDXGIFactory2 *pFactory, Config &config);
+
+/* MYIOSDECK spec 05 item 99: a swap chain creation as the program asked it */
+static void
+NoteSwapChainAsk(dxgilog::DisplayCall call, HRESULT hr, const void *caller, bool described, uint32_t width,
+                 uint32_t height, DXGI_FORMAT format, uint32_t buffers, bool windowed) {
+  dxgilog::NoteDisplayCall(call, hr, [&] {
+    return dxgilog::DisplayLine(
+        call,
+        described ? dxgilog::SwapChainAskArgs(width, height, str::format(format), buffers, windowed)
+                  : std::string("no description"),
+        hr, std::string(), dxgilog::t_display_internal, dxgilog::ModuleOfAddress(caller)
+    );
+  });
+}
 
 #ifdef DXMT_IOS
 LUID GetAdapterLuid(WMT::Device device);
@@ -82,6 +100,22 @@ public:
   HRESULT STDMETHODCALLTYPE
   CreateSwapChain(IUnknown *pDevice, DXGI_SWAP_CHAIN_DESC *pDesc,
                   IDXGISwapChain **ppSwapChain) final {
+    /* MYIOSDECK spec 05 item 99: the program's own description and who asked */
+    const void *caller = __builtin_return_address(0);
+    dxgilog::DisplayCallScope display_scope;
+    const HRESULT result = CreateSwapChainUnlogged(pDevice, pDesc, ppSwapChain);
+    if (display_scope.outer())
+      NoteSwapChainAsk(
+          dxgilog::DisplayCall::CreateSwapChain, result, caller, pDesc != nullptr,
+          pDesc ? pDesc->BufferDesc.Width : 0, pDesc ? pDesc->BufferDesc.Height : 0,
+          pDesc ? pDesc->BufferDesc.Format : DXGI_FORMAT_UNKNOWN, pDesc ? pDesc->BufferCount : 0,
+          pDesc ? pDesc->Windowed != FALSE : true
+      );
+    return result;
+  }
+
+  HRESULT
+  CreateSwapChainUnlogged(IUnknown *pDevice, DXGI_SWAP_CHAIN_DESC *pDesc, IDXGISwapChain **ppSwapChain) {
     if (ppSwapChain == nullptr || pDesc == nullptr || pDevice == nullptr)
       return DXGI_ERROR_INVALID_CALL;
 
@@ -116,6 +150,27 @@ public:
       IUnknown *pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
       const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc,
       IDXGIOutput *pRestrictToOutput, IDXGISwapChain1 **ppSwapChain) final {
+    /* MYIOSDECK spec 05 item 99: the program's own description and who asked (CreateSwapChain's
+       call is logged as that) */
+    const void *caller = __builtin_return_address(0);
+    dxgilog::DisplayCallScope display_scope;
+    const HRESULT result =
+        CreateSwapChainForHwndUnlogged(pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
+    if (display_scope.outer())
+      NoteSwapChainAsk(
+          dxgilog::DisplayCall::CreateSwapChainForHwnd, result, caller, pDesc != nullptr, pDesc ? pDesc->Width : 0,
+          pDesc ? pDesc->Height : 0, pDesc ? pDesc->Format : DXGI_FORMAT_UNKNOWN, pDesc ? pDesc->BufferCount : 0,
+          pFullscreenDesc ? pFullscreenDesc->Windowed != FALSE : true
+      );
+    return result;
+  }
+
+  HRESULT
+  CreateSwapChainForHwndUnlogged(
+      IUnknown *pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
+      const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc, IDXGIOutput *pRestrictToOutput,
+      IDXGISwapChain1 **ppSwapChain
+  ) {
     InitReturnPtr(ppSwapChain);
 
     if (!ppSwapChain || !pDesc || !hWnd || !pDevice)

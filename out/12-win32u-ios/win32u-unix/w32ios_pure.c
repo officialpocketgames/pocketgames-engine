@@ -156,6 +156,80 @@ int w32ios_desktop_connect_due( int has_desktop, int connected )
     return !has_desktop && !connected;
 }
 
+const char *w32ios_screen_call_name( enum w32ios_screen_call call )
+{
+    static const char *const names[W32IOS_SCREEN_CALLS] =
+    {
+        "GetSystemMetrics(SM_CX/CYSCREEN)", "GetSystemMetrics(SM_CX/CYVIRTUALSCREEN)",
+        "GetMonitorInfo rcMonitor", "GetMonitorInfo rcWork", "EnumDisplaySettings(ENUM_CURRENT_SETTINGS)",
+        "EnumDisplaySettings(ENUM_REGISTRY_SETTINGS)", "EnumDisplaySettings(mode list)",
+        "GetDeviceCaps(HORZRES/VERTRES)", "GetDeviceCaps(DESKTOPHORZRES/DESKTOPVERTRES)",
+        "GetDeviceCaps(LOGPIXELSX/Y)", "GetDpiForSystem", "GetDpiForMonitor", "desktop window rect",
+    };
+    return (unsigned int)call < W32IOS_SCREEN_CALLS ? names[call] : "?";
+}
+
+int w32ios_screen_call_is_dpi( enum w32ios_screen_call call )
+{
+    return call == W32IOS_SCREEN_CAPS_DPI || call == W32IOS_SCREEN_DPI_SYSTEM || call == W32IOS_SCREEN_DPI_MONITOR;
+}
+
+int w32ios_screen_log_due( struct w32ios_screen_log *log, enum w32ios_screen_call call, int w, int h,
+                           int ref_w, int ref_h )
+{
+    uint32_t bit;
+
+    if ((unsigned int)call >= W32IOS_SCREEN_CALLS) return 0;
+    bit = 1u << call;
+    if (!(log->seen & bit))
+    {
+        log->seen |= bit;
+        log->last_w[call] = w;
+        log->last_h[call] = h;
+        return 1;
+    }
+    if (call == W32IOS_SCREEN_MODE_LIST) return 0;
+    if (w == ref_w && h == ref_h) return 0;
+    if (w == log->last_w[call] && h == log->last_h[call]) return 0;
+    log->last_w[call] = w;
+    log->last_h[call] = h;
+    return 1;
+}
+
+/* pairs of (width index, height index) and their call */
+static int pair_call( int index, const int (*pairs)[3], int count, int *partner, int *is_height )
+{
+    int i;
+
+    for (i = 0; i < count; i++)
+    {
+        if (index == pairs[i][0]) { *partner = pairs[i][1]; *is_height = 0; return pairs[i][2]; }
+        if (index == pairs[i][1]) { *partner = pairs[i][0]; *is_height = 1; return pairs[i][2]; }
+    }
+    return -1;
+}
+
+int w32ios_metric_call( int index, int *partner, int *is_height )
+{
+    static const int pairs[][3] =
+    {
+        { 0 /* SM_CXSCREEN */, 1 /* SM_CYSCREEN */, W32IOS_SCREEN_METRICS },
+        { 78 /* SM_CXVIRTUALSCREEN */, 79 /* SM_CYVIRTUALSCREEN */, W32IOS_SCREEN_VIRTUAL },
+    };
+    return pair_call( index, pairs, 2, partner, is_height );
+}
+
+int w32ios_caps_call( int cap, int *partner, int *is_height )
+{
+    static const int pairs[][3] =
+    {
+        { 8 /* HORZRES */, 10 /* VERTRES */, W32IOS_SCREEN_CAPS_RES },
+        { 118 /* DESKTOPHORZRES */, 117 /* DESKTOPVERTRES */, W32IOS_SCREEN_CAPS_DESKTOP },
+        { 88 /* LOGPIXELSX */, 90 /* LOGPIXELSY */, W32IOS_SCREEN_CAPS_DPI },
+    };
+    return pair_call( cap, pairs, 3, partner, is_height );
+}
+
 uint64_t w32ios_ceiling( int wow64, uint64_t highest_user_address )
 {
     if (!wow64) return 0;

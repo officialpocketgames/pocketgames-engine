@@ -97,8 +97,10 @@ compile test_vp_output "$T/test_vp_output.c" $INC -I"$H/pe/dlls/winegstreamer" &
 # spec 14 round 4: openal32's unix side against a fake OpenAL Soft, and its export list
 OAINC="-I$H/openal-unix -I$H/pe/dlls/openal32"
 compile openal_unix "$H/openal-unix/openal_unix.c" $INC $OAINC
+compile eax_abi "$H/openal-unix/eax_abi.c" $INC $OAINC
+compile test_eax_abi "$T/test_eax_abi.c" $INC $OAINC && run_test test_eax_abi "" test_eax_abi eax_abi
 compile test_openal "$T/test_openal.c" $INC $OAINC && \
-  run_test test_openal "" test_openal openal_unix media_log stubs_common
+  run_test test_openal "" test_openal openal_unix eax_abi media_log stubs_common
 echo "==== check-openal-exports"
 sh "$T/check-openal-exports.sh" || fail "check-openal-exports"
 

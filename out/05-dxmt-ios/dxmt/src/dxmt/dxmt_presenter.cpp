@@ -1,8 +1,10 @@
 // Changed for MYIOSDECK (spec 05 E2). Upstream: DXMT a3a6e8f, MIT (see LICENSE).
 // Changed for MYIOSDECK (spec 05 item 90: Metal objects in the memory ledger).
+// Changed for MYIOSDECK (spec 05 item 99: the layer size read at creation logged).
 #include <algorithm>
 #include "Metal.hpp"
 #include "dxmt_format.hpp"
+#include "dxmt_layer_log.hpp" // MYIOSDECK spec 05 item 99
 #include "dxmt_presenter.hpp"
 #include "dxmt_mem_track.hpp" // MYIOSDECK spec 05 item 90
 #include "util_likely.hpp"
@@ -16,6 +18,9 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
     lib_(lib),
     sample_count_(sample_count) {
   layer_.getProps(layer_props_);
+  /* MYIOSDECK spec 05 item 99: what the layer answered before DXMT sets its drawable size */
+  layerlog::NoteLayerRead("the presenter's creation (before DXMT sets the drawable size)", layer_props_.drawable_width,
+                          layer_props_.drawable_height, layer_props_.contents_scale);
   layer_props_.device = device;
   layer_props_.opaque = true;
   layer_props_.display_sync_enabled = false;

@@ -1,0 +1,115 @@
+Spec 12 round 9 item 17 (logging): each answer a program gets about the screen's size or DPI
+goes to w32ios_screen_answer (sysparams_ios.inc), which logs the first one of each call per
+process and any that differs from the virtual monitor: GetSystemMetrics(ForDpi) screen and
+virtual-screen sizes, GetMonitorInfo, GetDpiForSystem, GetDpiForMonitor (sysparams.c),
+GetDeviceCaps HORZRES/VERTRES, DESKTOPHORZRES/VERTRES and LOGPIXELSX/Y of a display DC (dc.c),
+the desktop window's rectangle (window.c). Line numbers are those after the patches up to
+S12R9-15-foreground.patch.
+
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -4812,6 +4812,9 @@
+         return 0;
+     }
+ 
++#ifdef WINE_IOS
++    w32ios_screen_answer( W32IOS_SCREEN_DPI_SYSTEM, system_dpi, system_dpi );   /* spec 12 item 17 */
++#endif
+     return system_dpi;
+ }
+ 
+@@ -4836,6 +4839,9 @@
+     case DPI_AWARENESS_SYSTEM_AWARE: *x = *y = system_dpi; break;
+     default:                         get_monitor_dpi( monitor, type, x, y ); break;
+     }
++#ifdef WINE_IOS
++    w32ios_screen_answer( W32IOS_SCREEN_DPI_MONITOR, *x, *y );   /* spec 12 item 17 */
++#endif
+     return TRUE;
+ }
+ 
+@@ -7615,7 +7621,15 @@
+         return HandleToUlong( get_sys_color_pen(arg) );
+ 
+     case NtUserCallOneParam_GetSystemMetrics:
++#ifdef WINE_IOS
++    {
++        int value = get_system_metrics( arg );
++        w32ios_screen_metric( arg, value, 0, FALSE );   /* spec 12 item 17 */
++        return value;
++    }
++#else
+         return get_system_metrics( arg );
++#endif
+ 
+     case NtUserCallOneParam_SetKeyboardAutoRepeat:
+         return set_keyboard_auto_repeat( arg );
+@@ -7653,10 +7667,34 @@
+         return get_menu_info( UlongToHandle(arg1), (MENUINFO *)arg2 );
+ 
+     case NtUserCallTwoParam_GetMonitorInfo:
++#ifdef WINE_IOS
++    {
++        MONITORINFO *info = (MONITORINFO *)arg2;
++        BOOL ret = get_monitor_info( UlongToHandle(arg1), info, get_thread_dpi() );
++
++        if (ret)   /* spec 12 item 17 */
++        {
++            w32ios_screen_answer( W32IOS_SCREEN_MONITOR, info->rcMonitor.right - info->rcMonitor.left,
++                                  info->rcMonitor.bottom - info->rcMonitor.top );
++            w32ios_screen_answer( W32IOS_SCREEN_WORK, info->rcWork.right - info->rcWork.left,
++                                  info->rcWork.bottom - info->rcWork.top );
++        }
++        return ret;
++    }
++#else
+         return get_monitor_info( UlongToHandle(arg1), (MONITORINFO *)arg2, get_thread_dpi() );
++#endif
+ 
+     case NtUserCallTwoParam_GetSystemMetricsForDpi:
++#ifdef WINE_IOS
++    {
++        int value = get_system_metrics_for_dpi( arg1, arg2 );
++        w32ios_screen_metric( arg1, value, arg2, TRUE );   /* spec 12 item 17 */
++        return value;
++    }
++#else
+         return get_system_metrics_for_dpi( arg1, arg2 );
++#endif
+ 
+     case NtUserCallTwoParam_MonitorFromRect:
+         return HandleToUlong( monitor_from_rect( (const RECT *)arg1, arg2, get_thread_dpi() ));
+--- a/dlls/win32u/dc.c
++++ b/dlls/win32u/dc.c
+@@ -889,6 +889,19 @@
+     {
+         PHYSDEV physdev = GET_DC_PHYSDEV( dc, pGetDeviceCaps );
+         ret = physdev->funcs->pGetDeviceCaps( physdev, cap );
++#ifdef WINE_IOS
++        {
++            /* spec 12 item 17: a display DC's size and DPI, with the other dimension */
++            int partner, is_height, call = w32ios_caps_call( cap, &partner, &is_height ), other = 0;
++
++            if (call >= 0 && physdev->funcs->pGetDeviceCaps( physdev, TECHNOLOGY ) == DT_RASDISPLAY)
++                other = physdev->funcs->pGetDeviceCaps( physdev, partner );
++            else call = -1;
++            release_dc_ptr( dc );
++            if (call >= 0) w32ios_screen_answer( call, is_height ? other : ret, is_height ? ret : other );
++            return ret;
++        }
++#endif
+         release_dc_ptr( dc );
+     }
+     return ret;
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -1781,6 +1781,9 @@
+         else
+         {
+             rect = get_primary_monitor_rect( dpi );
++#ifdef WINE_IOS
++            w32ios_screen_answer( W32IOS_SCREEN_DESKTOP_RECT, rect.right - rect.left, rect.bottom - rect.top );   /* item 17 */
++#endif
+         }
+         rects->window = rect;
+         rects->client = rect;

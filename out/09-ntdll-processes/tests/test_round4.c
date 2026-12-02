@@ -229,6 +229,55 @@ static void test_lock_recursive( void )
     pthread_mutex_unlock( &rec );
 }
 
+/* ---------- named objects a program asks for ---------- */
+
+static void test_named_object( void )
+{
+    static char longname[1200], line[2000], expect[2000];
+    int i;
+
+    /* on only with PG_OBJ_NAMES=1 */
+    CHECK( ios_obj_names_enabled( "1" ) );
+    CHECK( !ios_obj_names_enabled( NULL ) );
+    CHECK( !ios_obj_names_enabled( "" ) );
+    CHECK( !ios_obj_names_enabled( "0" ) );
+    CHECK( !ios_obj_names_enabled( "yes" ) );
+
+    /* kernelbase's way: the name relative to the session's object directory */
+    ios_format_named_object( line, sizeof(line), "NtOpenEvent", "\\Sessions\\1\\BaseNamedObjects",
+                             "Launcher_SharedMemEvent", 0xc0000034 );
+    CHECK( !strcmp( line, "[obj] NtOpenEvent \\Sessions\\1\\BaseNamedObjects\\Launcher_SharedMemEvent -> 0xc0000034" ) );
+    /* an absolute name, no root */
+    ios_format_named_object( line, sizeof(line), "NtOpenSection", NULL, "\\BaseNamedObjects\\Local\\Map", 0xc0000034 );
+    CHECK( !strcmp( line, "[obj] NtOpenSection \\BaseNamedObjects\\Local\\Map -> 0xc0000034" ) );
+    ios_format_named_object( line, sizeof(line), "NtOpenMutant", "", "Global\\M", 0xc0000022 );
+    CHECK( !strcmp( line, "[obj] NtOpenMutant Global\\M -> 0xc0000022" ) );
+    /* a create that opened an existing object */
+    ios_format_named_object( line, sizeof(line), "NtCreateEvent", "\\BaseNamedObjects", "E", 0x40000000 );
+    CHECK( !strcmp( line, "[obj] NtCreateEvent \\BaseNamedObjects\\E -> 0x40000000" ) );
+    /* a root with no name of its own shown */
+    ios_format_named_object( line, sizeof(line), "NtOpenSemaphore", "(root 0x44)", "S", 0xc0000034 );
+    CHECK( !strcmp( line, "[obj] NtOpenSemaphore (root 0x44)\\S -> 0xc0000034" ) );
+
+    /* cut at 200 characters with an ellipsis, never inside a character */
+    for (i = 0; i < 300; i++) longname[i] = 'a' + i % 26;
+    longname[300] = 0;
+    ios_format_named_object( line, sizeof(line), "NtOpenSection", NULL, longname, 0xc0000034 );
+    snprintf( expect, sizeof(expect), "[obj] NtOpenSection %.200s\xe2\x80\xa6 -> 0xc0000034", longname );
+    CHECK( !strcmp( line, expect ) );
+    for (i = 0; i < 250; i++) { longname[2 * i] = (char)0xc3; longname[2 * i + 1] = (char)0xa9; }
+    longname[500] = 0;
+    ios_format_named_object( line, sizeof(line), "NtOpenEvent", NULL, longname, 0xc0000034 );
+    snprintf( expect, sizeof(expect), "[obj] NtOpenEvent %.400s\xe2\x80\xa6 -> 0xc0000034", longname );
+    CHECK( !strcmp( line, expect ) );
+    /* exactly 200: not cut */
+    for (i = 0; i < 200; i++) longname[i] = 'x';
+    longname[200] = 0;
+    ios_format_named_object( line, sizeof(line), "NtOpenEvent", NULL, longname, 0 );
+    snprintf( expect, sizeof(expect), "[obj] NtOpenEvent %s -> 0", longname );
+    CHECK( !strcmp( line, expect ) );
+}
+
 /* ---------- 2: the fault line names the call ---------- */
 
 static void test_fault_line( void )
@@ -311,6 +360,7 @@ int main( void )
     test_lock_live_holder( 1 );
     test_lock_recursive();
     test_fault_line();
+    test_named_object();
     test_lookups();
     printf( "%d checks, %d failed\n", checks, failures );
     return failures != 0;

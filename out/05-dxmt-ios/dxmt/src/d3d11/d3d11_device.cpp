@@ -8,6 +8,8 @@
 // Changed for MYIOSDECK (spec 06 round 3, item 3: shader bytecode checked before use).
 // Changed for MYIOSDECK (spec 05 item 95: the device's number; E_NOINTERFACE answers and
 // CheckFeatureSupport logged).
+// Changed for MYIOSDECK (spec 05 item 99: render targets and depth-stencils larger than every swap
+// chain logged).
 #include "com/com_guid.hpp"
 #include "d3d11_bytecode_check.hpp"
 #include "d3d11_format_support2.hpp"
@@ -15,6 +17,8 @@
 #include "dxmt_cuts.hpp"        // spec 05 clarification 73
 #include "d3d11_call_stats.hpp" // spec 05 clarification 63
 #include "d3d11_iid_names.hpp"  // spec 05 item 95
+#include "dxgi_display_log.hpp" // spec 05 item 99: the large-target lines
+#include "dxmt_names.hpp"       // spec 05 item 99: DXGI_FORMAT's names
 #include "d3d11_fence.hpp"
 #include "d3d11_input_layout.hpp"
 #include "d3d11_interfaces.hpp"
@@ -188,6 +192,7 @@ public:
                   const D3D11_SUBRESOURCE_DATA *pInitialData,
                   ID3D11Texture2D **ppTexture2D) override {
     D11_DEVICE_CALL(CreateTexture2D);
+    dxgilog::OuterCaller outer_caller(__builtin_return_address(0)); // MYIOSDECK spec 05 item 99
     DXMT_MEM_SCOPE_D3D11(pDesc); // MYIOSDECK spec 05 item 90: what the memory ledger records
     D3D11_TEXTURE2D_DESC1 desc1;
     UpgradeResourceDescription(pDesc, desc1);
@@ -948,7 +953,24 @@ public:
                    const D3D11_SUBRESOURCE_DATA *pInitialData,
                    ID3D11Texture2D1 **ppTexture2D) override {
     D11_DEVICE_CALL(CreateTexture2D1);
+    dxgilog::OuterCaller outer_caller(__builtin_return_address(0)); // MYIOSDECK spec 05 item 99
     DXMT_MEM_SCOPE_D3D11(pDesc); // MYIOSDECK spec 05 item 90: what the memory ledger records
+    const HRESULT hr = CreateTexture2D1Unlogged(pDesc, pInitialData, ppTexture2D);
+    /* MYIOSDECK spec 05 item 99: a render target or depth-stencil larger than every swap chain */
+    if (pDesc)
+      dxgilog::NoteLargeTarget(
+          dxgilog::TargetTexture{
+              pDesc->Width, pDesc->Height, pDesc->MipLevels, pDesc->ArraySize, pDesc->SampleDesc.Count,
+              pDesc->BindFlags, std::string()
+          },
+          hr, dxgilog::OuterCaller::get(), [&] { return str::format(pDesc->Format); }
+      );
+    return hr;
+  }
+
+  HRESULT
+  CreateTexture2D1Unlogged(const D3D11_TEXTURE2D_DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
+                           ID3D11Texture2D1 **ppTexture2D) {
     InitReturnPtr(ppTexture2D);
 
     if (!pDesc)

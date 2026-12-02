@@ -269,6 +269,8 @@ struct pgios_gamepad_vibration {
  *   WINEDEBUG                   Wine's debug channel string
  *   PG_WIN32U=1            use the iOS win32u paths
  *   PG_QUIET=1             turn off the unix side's heavy diagnostics
+ *   PG_OBJ_NAMES=1         test builds: log named-object opens that fail and named creates
+ *                          (first 32 per process); off when unset, whatever PG_QUIET says
  *   PG_INITIAL_CWD         the program's working folder as a Windows path ending in '\'
  *   PG_DOCS_DIR            the app's Documents directory
  *   PG_CA_BUNDLE           path of a PEM file of trusted root certificates

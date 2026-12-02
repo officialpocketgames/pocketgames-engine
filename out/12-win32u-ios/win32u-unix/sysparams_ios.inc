@@ -363,6 +363,36 @@ static NTSTATUS w32ios_enum_display_devices( UNICODE_STRING *device, DWORD index
 
 /* ---------------------------------------------------------------- C4/C5: modes */
 
+/* ---------------------------------------------------------------- item 17: what a program learns */
+
+/* Logs a program's answer about the screen's size or DPI: the first of each call per process,
+ * then any that differs from the virtual monitor (96 x 96 for DPI). dpi is win32u's system DPI
+ * (the prefix's LogPixels, 96 without it), aware the calling thread's DPI awareness. */
+void w32ios_screen_answer( int call, int w, int h )
+{
+    struct w32ios_size ref = w32ios_display_current();
+    struct w32ios_proc *proc = w32ios_proc_current();
+    BOOL dpi_call = w32ios_screen_call_is_dpi( call );
+
+    if (!w32ios_screen_log_due( &proc->screen_log, call, w, h, dpi_call ? USER_DEFAULT_SCREEN_DPI : ref.w,
+                                dpi_call ? USER_DEFAULT_SCREEN_DPI : ref.h ))
+        return;
+    w32ios_log( "screen asked by pid %u: %s -> %dx%d (dpi %u, aware %u)", (unsigned int)GetCurrentProcessId(),
+                w32ios_screen_call_name( call ), w, h, system_dpi,
+                (unsigned int)NTUSER_DPI_CONTEXT_GET_AWARENESS( get_thread_dpi_awareness_context() ) );
+}
+
+/* GetSystemMetrics / GetSystemMetricsForDpi answered index with value (dpi 0: the thread's) */
+void w32ios_screen_metric( int index, int value, UINT dpi, BOOL for_dpi )
+{
+    int partner, is_height, call = w32ios_metric_call( index, &partner, &is_height ), other;
+
+    if (call < 0) return;
+    other = for_dpi ? get_system_metrics_for_dpi( partner, dpi ) : get_system_metrics( partner );
+    if (is_height) w32ios_screen_answer( call, other, value );
+    else w32ios_screen_answer( call, value, other );
+}
+
 static BOOL w32ios_enum_display_settings( UNICODE_STRING *device, DWORD index, DEVMODEW *devmode,
                                           DWORD flags )
 {
@@ -395,6 +425,9 @@ static BOOL w32ios_enum_display_settings( UNICODE_STRING *device, DWORD index, D
         size = modes[index];
     }
     w32ios_display_fill_devmode( devmode, size );
+    w32ios_screen_answer( index == ENUM_CURRENT_SETTINGS ? W32IOS_SCREEN_MODE_CURRENT :
+                          index == ENUM_REGISTRY_SETTINGS ? W32IOS_SCREEN_MODE_REGISTRY : W32IOS_SCREEN_MODE_LIST,
+                          size.w, size.h );   /* item 17 */
     return TRUE;
 }
 

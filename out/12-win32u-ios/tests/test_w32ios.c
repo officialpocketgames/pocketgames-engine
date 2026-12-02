@@ -623,6 +623,41 @@ static void test_desktop_at_user32_init( void )
     CHECK( child.has_desktop && !child.connects );
 }
 
+/* item 17: which screen answers are logged */
+static void test_screen_log( void )
+{
+    struct w32ios_screen_log log = { 0 };
+    int partner = -1, is_height = -1;
+
+    /* the first answer of each call, then only answers off the virtual monitor (or 96 dpi) */
+    CHECK( w32ios_screen_log_due( &log, W32IOS_SCREEN_METRICS, 1280, 720, 1280, 720 ) );
+    CHECK( !w32ios_screen_log_due( &log, W32IOS_SCREEN_METRICS, 1280, 720, 1280, 720 ) );
+    CHECK( w32ios_screen_log_due( &log, W32IOS_SCREEN_METRICS, 3840, 2160, 1280, 720 ) );   /* differs */
+    CHECK( !w32ios_screen_log_due( &log, W32IOS_SCREEN_METRICS, 3840, 2160, 1280, 720 ) );  /* same again */
+    CHECK( !w32ios_screen_log_due( &log, W32IOS_SCREEN_METRICS, 1280, 720, 1280, 720 ) );
+    CHECK( w32ios_screen_log_due( &log, W32IOS_SCREEN_MONITOR, 1280, 720, 1280, 720 ) );    /* its own first */
+    CHECK( w32ios_screen_log_due( &log, W32IOS_SCREEN_DPI_SYSTEM, 288, 288, 96, 96 ) );
+    CHECK( !w32ios_screen_log_due( &log, W32IOS_SCREEN_DPI_SYSTEM, 288, 288, 96, 96 ) );
+    CHECK( w32ios_screen_log_due( &log, W32IOS_SCREEN_MODE_LIST, 1280, 720, 1280, 720 ) );
+    CHECK( !w32ios_screen_log_due( &log, W32IOS_SCREEN_MODE_LIST, 800, 600, 1280, 720 ) );  /* the list: once */
+    CHECK( !w32ios_screen_log_due( &log, W32IOS_SCREEN_CALLS, 1, 1, 2, 2 ) );
+    CHECK( w32ios_screen_call_is_dpi( W32IOS_SCREEN_CAPS_DPI ) && !w32ios_screen_call_is_dpi( W32IOS_SCREEN_CAPS_RES ) );
+    CHECK( !strcmp( w32ios_screen_call_name( W32IOS_SCREEN_DPI_MONITOR ), "GetDpiForMonitor" ) );
+
+    /* the indexes and their other dimension */
+    CHECK_EQ( w32ios_metric_call( 0, &partner, &is_height ), W32IOS_SCREEN_METRICS );
+    CHECK( partner == 1 && !is_height );
+    CHECK_EQ( w32ios_metric_call( 79, &partner, &is_height ), W32IOS_SCREEN_VIRTUAL );
+    CHECK( partner == 78 && is_height );
+    CHECK_EQ( w32ios_metric_call( 5, &partner, &is_height ), -1 );
+    CHECK_EQ( w32ios_caps_call( 10, &partner, &is_height ), W32IOS_SCREEN_CAPS_RES );
+    CHECK( partner == 8 && is_height );
+    CHECK_EQ( w32ios_caps_call( 118, &partner, &is_height ), W32IOS_SCREEN_CAPS_DESKTOP );
+    CHECK( partner == 117 && !is_height );
+    CHECK_EQ( w32ios_caps_call( 90, &partner, &is_height ), W32IOS_SCREEN_CAPS_DPI );
+    CHECK_EQ( w32ios_caps_call( 2, &partner, &is_height ), -1 );   /* TECHNOLOGY */
+}
+
 static void test_pp_table( void )
 {
     static struct w32ios_pp_table table;
@@ -996,6 +1031,7 @@ int main( void )
     test_toplevel_report();
     test_first_show();
     test_desktop_at_user32_init();
+    test_screen_log();
     test_client_procs();
     test_builtin_action();
     test_ceiling();

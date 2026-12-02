@@ -31,6 +31,18 @@ char *ios_format_syscall_fault( char *buf, size_t len, unsigned int serial, cons
                                 const uint64_t args[4], uint64_t pc, const char *symbol, uint64_t offset,
                                 uint64_t address, int count );
 
+/* ---------- named objects a program asks for (with app spec 36 clarification 41 step 2) ----------
+ * "[obj] <api> <name> -> <status>": name is the root directory's name and the object's name
+ * joined with '\' (either may be empty or NULL), cut at IOS_OBJECT_NAME_MAX characters (code
+ * points) with "…". Returns buf. IOS_OBJECT_LINES lines per process at most. */
+#define IOS_OBJECT_NAME_MAX 200
+#define IOS_OBJECT_LINES     32
+/* the lines are written only with PG_OBJ_NAMES=1 (test builds; independent of PG_QUIET):
+ * 1 for the variable's value "1", else 0 (unset included) */
+int ios_obj_names_enabled( const char *value );
+char *ios_format_named_object( char *buf, size_t len, const char *api, const char *root, const char *name,
+                               unsigned int status );
+
 /* ---------- item 3: tight file-lookup loops ----------
  * One thread's lookups (NtQueryAttributesFile, NtQueryFullAttributesFile, NtOpenFile) in a window
  * of 10 s. The paths are counted in a table of IOS_LOOKUP_PATHS entries; when it is full the

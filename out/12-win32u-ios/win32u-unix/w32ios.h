@@ -63,6 +63,8 @@ struct w32ios_proc
     LONG             foreground_none_logged;
     /* item 16: connected to a window station and desktop at user32 init (class_ios.inc) */
     LONG             desktop_connected;
+    /* item 17: the screen-size and DPI answers logged for this process */
+    struct w32ios_screen_log screen_log;
     /* class.c */
     struct list      pp_class_list;
     /* dce.c */
@@ -225,6 +227,12 @@ const char *w32ios_foreground_reason( const char *reason, BOOL force );
 /* set_foreground_window changed the foreground; NtUserGetForegroundWindow answered */
 void w32ios_foreground_changed( HWND hwnd, BOOL mouse, BOOL internal );
 void w32ios_foreground_asked( HWND hwnd );
+
+/* item 17 (sysparams_ios.inc, called from the patched sysparams.c, dc.c and window.c): log a
+ * program's answer w x h for one of enum w32ios_screen_call; GetSystemMetrics(ForDpi) and
+ * GetDeviceCaps answers for one index, completed with the other dimension */
+void w32ios_screen_answer( int call, int w, int h );
+void w32ios_screen_metric( int index, int value, UINT dpi, BOOL for_dpi );
 
 /* ---------------------------------------------------------------- Part F: XInput */
 

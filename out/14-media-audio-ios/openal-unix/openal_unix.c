@@ -33,6 +33,7 @@
 #include "media_log.h"
 #include "openal_api.h"
 #include "unixlib.h"
+#include "eax_abi.h"
 
 #define LOG_PREFIX "[openal] "
 #define OA_MAX_HANDLES 256
@@ -53,6 +54,7 @@ struct oa_handle
     int game_paused;       /* a device the program paused itself */
     int pending_error;     /* round 6 item 9: an ALC error the call log read, kept for the program */
     uint64_t al_at_open;   /* round 6 item 10: the al* call count when the device opened */
+    unsigned int strings_logged;   /* round 6 item 12: a context's alGetString answers logged */
 };
 
 struct oa_proc
@@ -97,6 +99,7 @@ static uint32_t handle_alloc( int kind, void *host, const void *peb )
         handles[i].device = 0;
         handles[i].game_paused = 0;
         handles[i].pending_error = 0;
+        handles[i].strings_logged = 0;
         return ((uint32_t)handles[i].gen << 16) | (i + 1);
     }
     return 0;
@@ -561,6 +564,129 @@ void oa_eax_reset( void )
     pthread_mutex_unlock( &eax_lock );
 }
 
+/* ---------------------------------------------------------------- round 6 item 12 */
+
+#define OA_EAX_LINES 32
+static volatile int32_t eax_set_lines, eax_get_lines;
+
+/* the first 32 EAXSet and 32 EAXGet calls: property set (the GUID as given), property, source,
+ * size and result. The size OpenAL Soft expects isn't known here (QUESTIONS 14-45). */
+/* what the EAX call on this thread found, for its log line (eax_call) */
+static __thread uint8_t tls_eax_effect[16];   /* the effect loaded in the slot */
+static __thread int tls_eax_effect_known, tls_eax_translated;
+
+/* EAXSet/EAXGet with the value translated between the program's Windows layout and our OpenAL
+ * Soft's (eax_abi.h): a value with a long or unsigned long goes through a zeroed buffer of
+ * OpenAL Soft's size; EAXGet copies back at most the Windows size of what the caller's buffer
+ * holds, never more. Values without such fields, unknown sets or properties, a size below the
+ * Windows one, and a NULL value pass unchanged (OpenAL Soft answers them as before). */
+#define EAX_NATIVE_MAX 1024
+
+static ALenum eax_call( uint32_t func, const uint64_t *a )
+{
+    uint8_t *value = A_P(3), native[EAX_NATIVE_MAX], win[EAX_NATIVE_MAX];
+    const uint8_t *guid = A_P(0), *effect = NULL;
+    uint32_t property = A_U(1), id = property & ~EAX_DEFERRED;
+    ALuint source = A_U(2), size = A_U(4);
+    struct eax_set set = eax_classify( guid );
+    const char *layout = NULL;
+    size_t wsize, nsize, count;
+    int array = 0;
+    ALenum r;
+
+    tls_eax_effect_known = tls_eax_translated = 0;
+    /* an EAX 4/5 slot's effect property: its layout is that of the effect loaded there */
+    if (set.kind == EAXK_FXSLOT && id && id < EAX_FXSLOT_NONE &&
+        !eax.get( guid, EAX_FXSLOT_LOADEFFECT, 0, tls_eax_effect, sizeof(tls_eax_effect) ))
+    {
+        tls_eax_effect_known = 1;
+        effect = tls_eax_effect;
+    }
+    if (set.kind != EAXK_UNKNOWN) layout = eax_layout( &set, property, effect, &array );
+    if (!value || !eax_layout_differs( layout ))
+        return func == OAF_EAXSet ? eax.set( guid, property, source, value, size )
+                                  : eax.get( guid, property, source, value, size );
+
+    wsize = eax_layout_size( layout, 0 );
+    nsize = eax_layout_size( layout, 1 );
+    count = array ? size / wsize : size >= wsize;
+    if (count * nsize > sizeof(native)) count = sizeof(native) / nsize;
+    if (!count)   /* smaller than the Windows value: as given */
+        return func == OAF_EAXSet ? eax.set( guid, property, source, value, size )
+                                  : eax.get( guid, property, source, value, size );
+
+    tls_eax_translated = 1;
+    if (func == OAF_EAXSet)
+    {
+        eax_to_native( layout, value, count, native );
+        return eax.set( guid, property, source, native, (ALuint)(count * nsize) );
+    }
+    memset( native, 0, count * nsize );
+    if ((r = eax.get( guid, property, source, native, (ALuint)(count * nsize) ))) return r;
+    eax_to_windows( layout, native, count, win );
+    memcpy( value, win, count * wsize );   /* count * wsize <= size: within the caller's buffer */
+    return r;
+}
+
+static void log_eax( uint32_t func, const uint64_t *a, uint64_t ret )
+{
+    const uint8_t *g = A_P(0);
+    char guid[48];
+    int array_value = 0;
+
+    if (__atomic_fetch_add( func == OAF_EAXSet ? &eax_set_lines : &eax_get_lines, 1, __ATOMIC_RELAXED ) >=
+        OA_EAX_LINES)
+        return;
+    if (g)
+        snprintf( guid, sizeof(guid), "{%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+                  g[3], g[2], g[1], g[0], g[5], g[4], g[7], g[6], g[8], g[9], g[10], g[11], g[12], g[13], g[14],
+                  g[15] );
+    else snprintf( guid, sizeof(guid), "NULL" );
+    {
+        /* the set by name, and the sizes of the value: Windows (as the program passes it) and
+         * this OpenAL Soft's (iOS: long is 8 bytes), eax_abi.c */
+        struct eax_set set = eax_classify( g );
+        const uint8_t *effect = tls_eax_effect_known ? tls_eax_effect : NULL;
+        const char *layout = set.kind ? eax_layout( &set, A_U(1), effect, &array_value ) : NULL;
+        const char *effect_name = effect ? eax_effect_name( effect ) : NULL;
+        char sizes[96];
+
+        if (layout)
+            snprintf( sizes, sizeof(sizes), "; value %s%zu bytes on Windows, %zu in OpenAL Soft%s",
+                      array_value ? "elements of " : "", eax_layout_size( layout, 0 ), eax_layout_size( layout, 1 ),
+                      tls_eax_translated ? " (translated)" : "" );
+        else snprintf( sizes, sizeof(sizes), "; value size not known here" );
+        iom_log( LOG_PREFIX, "%s(%s%s%s, property %#x, source %u, size %u) -> %#x%s", oa_info[func].name,
+                 set.name ? set.name : guid, effect_name ? " with " : "", effect_name ? effect_name : "",
+                 (unsigned int)A_U(1), (unsigned int)A_U(2), (unsigned int)A_U(4), (unsigned int)ret, sizes );
+    }
+}
+
+/* alGetString's AL_VENDOR, AL_VERSION, AL_RENDERER and AL_EXTENSIONS answers, once per context
+ * (when the answer was copied, not at the size step) */
+static void log_al_string( const uint64_t *a, uint64_t need )
+{
+    unsigned int bit = (unsigned int)(A_I(0) - 0xb001);   /* AL_VENDOR .. AL_EXTENSIONS */
+    static const char *const names[4] = { "AL_VENDOR", "AL_VERSION", "AL_RENDERER", "AL_EXTENSIONS" };
+    const char *s = A_P(1);
+    unsigned int i, id = 0;
+
+    if (bit >= 4 || !s || !need || a[2] < need || !tls_applied) return;
+    pthread_mutex_lock( &lock );
+    for (i = 0; i < OA_MAX_HANDLES; i++)
+        if (handles[i].kind == H_CONTEXT && handles[i].host == tls_applied)
+        {
+            if (!(handles[i].strings_logged & (1u << bit)))
+            {
+                handles[i].strings_logged |= 1u << bit;
+                id = id_of( &handles[i] );
+            }
+            break;
+        }
+    pthread_mutex_unlock( &lock );
+    if (id) iom_log( LOG_PREFIX, "alGetString(%s) in context %#x -> \"%.400s\"", names[bit], id, s );
+}
+
 /* ---------------------------------------------------------------- round 6 item 10 */
 
 #define OA_GEN_LINES 32
@@ -943,11 +1069,9 @@ static uint64_t al_call( uint32_t func, const uint64_t *a )
     case OAF_alGetSourcei64vSOFT: api->alGetSourcei64vSOFT( A_U(0), A_I(1), A_P(2) ); break;
     /* EAX (round 6 items 10, 11): looked up at the first use; without it, "no EAX" */
     case OAF_EAXSet:
-        if (!eax_lookup()) return AL_INVALID_OPERATION_VALUE;
-        return (uint64_t)(uint32_t)eax.set( A_P(0), A_U(1), A_U(2), A_P(3), A_U(4) );
     case OAF_EAXGet:
         if (!eax_lookup()) return AL_INVALID_OPERATION_VALUE;
-        return (uint64_t)(uint32_t)eax.get( A_P(0), A_U(1), A_U(2), A_P(3), A_U(4) );
+        return (uint64_t)(uint32_t)eax_call( func, a );   /* the value translated (item 12) */
     case OAF_EAXSetBufferMode:
         if (!eax_has( "EAXSetBufferMode" )) return 0;
         return (uint8_t)eax.set_buffer_mode( A_I(0), A_P(1), A_I(2) );
@@ -997,6 +1121,8 @@ static oa_status openal_call( struct openal32_call_params *params, int wow64 )
         params->ret = al_call( func, a );
         count_al_call( func );
         if (func == OAF_alIsExtensionPresent) log_query( func, A_P(0), params->ret ? "1" : "0" );
+        else if (func == OAF_alGetString) log_al_string( a, params->ret );   /* round 6 item 12 */
+        else if (func == OAF_EAXSet || func == OAF_EAXGet) log_eax( func, a, params->ret );
         return 0;
     }
     pthread_mutex_lock( &lock );
