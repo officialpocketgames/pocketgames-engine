@@ -122,6 +122,15 @@ int w32ios_screen_log_due( struct w32ios_screen_log *log, enum w32ios_screen_cal
 int w32ios_metric_call( int index, int *partner, int *is_height );
 int w32ios_caps_call( int cap, int *partner, int *is_height );
 
+/* The top-level windows' order for the bridge (pgios_toplevel_order). windows: the desktop's
+ * children, topmost first; eligible[i]: window i is one the bridge gets (top-level, visible, not
+ * minimized, not being destroyed). Copies the eligible ones, in order, to out (at most max);
+ * returns how many. */
+int w32ios_order_build( const uintptr_t *windows, const unsigned char *eligible, int n, uintptr_t *out, int max );
+/* Whether the list now differs from the one last reported (last_n < 0: none reported yet, so an
+ * empty list isn't reported either). */
+int w32ios_order_changed( const uintptr_t *last, int last_n, const uintptr_t *now, int now_n );
+
 /* B1: the allocation ceiling of a thread. A WoW64 thread gets the guest ceiling OR 0x7fffffff;
  * every other thread 0. */
 uint64_t w32ios_ceiling( int wow64, uint64_t highest_user_address );

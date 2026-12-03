@@ -460,6 +460,81 @@ static BOOL ios_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surfac
     return TRUE;
 }
 
+/* ---------------------------------------------------------------- top-level z-order for the bridge */
+
+#define ORDER_MAX 256
+#define WINDOW_EVENTS_MAX 200   /* logged per program */
+
+static pthread_mutex_t order_lock = PTHREAD_MUTEX_INITIALIZER;
+static uintptr_t order_last[ORDER_MAX];
+static int order_last_count = -1;   /* nothing reported yet */
+
+/* Tells the bridge the top-level windows it gets frames for (visible, not minimized), topmost
+ * first, when that list changed (any process's windows: all share the one desktop). gone: a
+ * window being destroyed, left out. Runs on the Wine thread with no win32u lock held; the hook
+ * is called under order_lock so two threads' lists reach the bridge in the order they were taken. */
+static void report_toplevel_order( HWND gone )
+{
+    uintptr_t windows[ORDER_MAX], now[ORDER_MAX];
+    unsigned char eligible[ORDER_MAX];
+    HWND hwnds[ORDER_MAX], *list;
+    int n = 0, count, i;
+
+    if (!pgios_toplevel_order) return;
+    if (!(list = list_window_children( NtUserGetDesktopWindow() ))) return;
+    for (n = 0; list[n] && n < ORDER_MAX; n++)
+    {
+        DWORD style = get_window_long( list[n], GWL_STYLE );
+
+        windows[n] = (uintptr_t)list[n];
+        eligible[n] = list[n] != gone && (style & WS_VISIBLE) && !(style & WS_MINIMIZE) && is_toplevel( list[n] );
+    }
+    free( list );
+    count = w32ios_order_build( windows, eligible, n, now, ORDER_MAX );
+
+    pthread_mutex_lock( &order_lock );
+    if (w32ios_order_changed( order_last, order_last_count, now, count ))
+    {
+        memcpy( order_last, now, count * sizeof(now[0]) );
+        order_last_count = count;
+        for (i = 0; i < count; i++) hwnds[i] = (HWND)now[i];
+        pgios_toplevel_order( hwnds, count );
+    }
+    pthread_mutex_unlock( &order_lock );
+}
+
+/* a top-level window's show, hide, state or z-order change, the first WINDOW_EVENTS_MAX per program */
+static void log_window_event( HWND hwnd, const char *what )
+{
+    if (InterlockedIncrement( &w32ios_proc_current()->window_events ) > WINDOW_EVENTS_MAX) return;
+    w32ios_log( "window %p pid %u: %s", hwnd, (unsigned int)GetCurrentProcessId(), what );
+}
+
+static void log_window_changes( HWND hwnd, HWND insert_after, UINT swp_flags )
+{
+    char buffer[64];
+
+    if (swp_flags & SWP_SHOWWINDOW) log_window_event( hwnd, "shown" );
+    if (swp_flags & SWP_HIDEWINDOW) log_window_event( hwnd, "hidden" );
+    if (swp_flags & SWP_STATECHANGED)
+    {
+        DWORD style = get_window_long( hwnd, GWL_STYLE );
+        log_window_event( hwnd, (style & WS_MINIMIZE) ? "minimized" : (style & WS_MAXIMIZE) ? "maximized" : "restored" );
+    }
+    if (!(swp_flags & SWP_NOZORDER))
+    {
+        if (insert_after == HWND_TOP) log_window_event( hwnd, "z-order top" );
+        else if (insert_after == HWND_BOTTOM) log_window_event( hwnd, "z-order bottom" );
+        else if (insert_after == HWND_TOPMOST) log_window_event( hwnd, "z-order topmost" );
+        else if (insert_after == HWND_NOTOPMOST) log_window_event( hwnd, "z-order not topmost" );
+        else
+        {
+            snprintf( buffer, sizeof(buffer), "z-order after %p", insert_after );
+            log_window_event( hwnd, buffer );
+        }
+    }
+}
+
 static void ios_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
                                   const struct window_rects *new_rects, struct window_surface *surface )
 {
@@ -478,6 +553,13 @@ static void ios_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint,
 
     if (pgios_pWindowPosChanged)
         pgios_pWindowPosChanged( hwnd, insert_after, owner_hint, swp_flags, new_rects, surface );
+
+    /* the order, visibility or state of a top-level window may have changed */
+    if (toplevel && (!(swp_flags & SWP_NOZORDER) || (swp_flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW | SWP_STATECHANGED))))
+    {
+        log_window_changes( hwnd, insert_after, swp_flags );
+        report_toplevel_order( 0 );
+    }
 }
 
 /* ---------------------------------------------------------------- E6 and item 15: foreground */
@@ -638,6 +720,7 @@ static BOOL ios_CreateWindow( HWND hwnd )
 {
     if (pgios_pCreateWindow && !pgios_pCreateWindow( hwnd )) return FALSE;
     report_toplevel( hwnd );
+    if (is_toplevel( hwnd )) report_toplevel_order( 0 );   /* a window created visible joins the list */
     return TRUE;
 }
 
@@ -655,6 +738,7 @@ static void ios_SetWindowStyle( HWND hwnd, INT offset, STYLESTRUCT *style )
 static void ios_DestroyWindow( HWND hwnd )
 {
     if (pgios_pDestroyWindow) pgios_pDestroyWindow( hwnd );
+    if (is_toplevel( hwnd )) report_toplevel_order( hwnd );   /* it leaves the list */
 }
 
 static UINT ios_ShowWindow( HWND hwnd, INT cmd, RECT *rect, UINT swp )

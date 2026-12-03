@@ -658,6 +658,101 @@ static void test_screen_log( void )
     CHECK_EQ( w32ios_caps_call( 2, &partner, &is_height ), -1 );   /* TECHNOLOGY */
 }
 
+/* the top-level order the bridge gets: a model desktop (children topmost first) and the hook */
+struct order_model
+{
+    uintptr_t windows[8];
+    unsigned char visible[8];
+    int n;
+    uintptr_t last[8];
+    int last_n, calls;
+};
+
+static void order_report( struct order_model *m, uintptr_t gone )
+{
+    unsigned char eligible[8];
+    uintptr_t now[8];
+    int i, count;
+
+    for (i = 0; i < m->n; i++) eligible[i] = m->visible[i] && m->windows[i] != gone;
+    count = w32ios_order_build( m->windows, eligible, m->n, now, 8 );
+    if (!w32ios_order_changed( m->last, m->last_n, now, count )) return;
+    memcpy( m->last, now, count * sizeof(now[0]) );
+    m->last_n = count;
+    m->calls++;
+}
+
+static void order_move_top( struct order_model *m, int index )
+{
+    uintptr_t w = m->windows[index];
+    unsigned char v = m->visible[index];
+
+    memmove( m->windows + 1, m->windows, index * sizeof(m->windows[0]) );
+    memmove( m->visible + 1, m->visible, index );
+    m->windows[0] = w;
+    m->visible[0] = v;
+}
+
+static void test_toplevel_order( void )
+{
+    struct order_model m = { .n = 0, .last_n = -1 };
+    const uintptr_t launcher = 0x1007e, game = 0x2009a, hidden = 0x3000;
+    uintptr_t out[4];
+    unsigned char eligible[4] = { 1, 0, 1, 1 };
+    uintptr_t windows[4] = { 1, 2, 3, 4 };
+
+    /* the list keeps the desktop's order and leaves out the others */
+    CHECK_EQ( w32ios_order_build( windows, eligible, 4, out, 4 ), 3 );
+    CHECK( out[0] == 1 && out[1] == 3 && out[2] == 4 );
+    CHECK_EQ( w32ios_order_build( windows, eligible, 4, out, 2 ), 2 );   /* capped */
+    CHECK( !w32ios_order_changed( NULL, -1, out, 0 ) );                  /* nothing yet, nothing reported */
+    CHECK( w32ios_order_changed( out, 2, windows, 2 ) );
+
+    /* create: a hidden window doesn't change the list, so no call */
+    m.windows[0] = hidden; m.visible[0] = 0; m.n = 1;
+    order_report( &m, 0 );
+    CHECK_EQ( m.calls, 0 );
+    /* the launcher is created and shown: one call */
+    memmove( m.windows + 1, m.windows, sizeof(m.windows[0]) ); memmove( m.visible + 1, m.visible, 1 );
+    m.windows[0] = launcher; m.visible[0] = 1; m.n = 2;
+    order_report( &m, 0 );
+    CHECK_EQ( m.calls, 1 );
+    CHECK( m.last_n == 1 && m.last[0] == launcher );
+    /* the game's window shown on top of it: one call, game first */
+    memmove( m.windows + 1, m.windows, 2 * sizeof(m.windows[0]) ); memmove( m.visible + 1, m.visible, 2 );
+    m.windows[0] = game; m.visible[0] = 1; m.n = 3;
+    order_report( &m, 0 );
+    CHECK_EQ( m.calls, 2 );
+    CHECK( m.last_n == 2 && m.last[0] == game && m.last[1] == launcher );
+    /* no change (a move without a z-order change, or the same order again): no call */
+    order_report( &m, 0 );
+    CHECK_EQ( m.calls, 2 );
+    /* the launcher is brought to the top: order change */
+    order_move_top( &m, 1 );
+    order_report( &m, 0 );
+    CHECK_EQ( m.calls, 3 );
+    CHECK( m.last[0] == launcher && m.last[1] == game );
+    /* the launcher hides: it leaves the list */
+    m.visible[0] = 0;
+    order_report( &m, 0 );
+    CHECK_EQ( m.calls, 4 );
+    CHECK( m.last_n == 1 && m.last[0] == game );
+    /* shown again */
+    m.visible[0] = 1;
+    order_report( &m, 0 );
+    CHECK_EQ( m.calls, 5 );
+    /* destroyed: left out while it's still listed */
+    order_report( &m, launcher );
+    CHECK_EQ( m.calls, 6 );
+    CHECK( m.last_n == 1 && m.last[0] == game );
+    memmove( m.windows, m.windows + 1, (m.n - 1) * sizeof(m.windows[0]) );   /* now gone */
+    memmove( m.visible, m.visible + 1, m.n - 1 );
+    m.n--;
+    /* the hidden window being destroyed changes nothing */
+    order_report( &m, hidden );
+    CHECK_EQ( m.calls, 6 );
+}
+
 static void test_pp_table( void )
 {
     static struct w32ios_pp_table table;
@@ -1032,6 +1127,7 @@ int main( void )
     test_first_show();
     test_desktop_at_user32_init();
     test_screen_log();
+    test_toplevel_order();
     test_client_procs();
     test_builtin_action();
     test_ceiling();

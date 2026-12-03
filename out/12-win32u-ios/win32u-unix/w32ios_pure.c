@@ -219,6 +219,25 @@ int w32ios_metric_call( int index, int *partner, int *is_height )
     return pair_call( index, pairs, 2, partner, is_height );
 }
 
+int w32ios_order_build( const uintptr_t *windows, const unsigned char *eligible, int n, uintptr_t *out, int max )
+{
+    int i, count = 0;
+
+    for (i = 0; i < n && count < max; i++)
+        if (eligible[i]) out[count++] = windows[i];
+    return count;
+}
+
+int w32ios_order_changed( const uintptr_t *last, int last_n, const uintptr_t *now, int now_n )
+{
+    int i;
+
+    if (last_n < 0) return now_n > 0;
+    if (last_n != now_n) return 1;
+    for (i = 0; i < now_n; i++) if (last[i] != now[i]) return 1;
+    return 0;
+}
+
 int w32ios_caps_call( int cap, int *partner, int *is_height )
 {
     static const int pairs[][3] =

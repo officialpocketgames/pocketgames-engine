@@ -65,6 +65,8 @@ struct w32ios_proc
     LONG             desktop_connected;
     /* item 17: the screen-size and DPI answers logged for this process */
     struct w32ios_screen_log screen_log;
+    /* top-level window events logged for this process (show, hide, z-order; capped) */
+    LONG             window_events;
     /* class.c */
     struct list      pp_class_list;
     /* dce.c */
