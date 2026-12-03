@@ -469,25 +469,50 @@ static pthread_mutex_t order_lock = PTHREAD_MUTEX_INITIALIZER;
 static uintptr_t order_last[ORDER_MAX];
 static int order_last_count = -1;   /* nothing reported yet */
 
+/* Logs a list sent to the bridge: the caller's desktop window and every window the server lists
+ * on it, with its process and why it was left out (the first WINDOW_EVENTS_MAX lines per program). */
+static void log_order( HWND desktop, const uintptr_t *windows, const char *const *left_out, int n )
+{
+    char buffer[1024];
+    int i, pos = 0;
+    DWORD pid;
+
+    if (InterlockedIncrement( &w32ios_proc_current()->window_events ) > WINDOW_EVENTS_MAX) return;
+    buffer[0] = 0;
+    for (i = 0; i < n && pos < (int)sizeof(buffer) - 64; i++)
+    {
+        pid = 0;
+        NtUserGetWindowThread( (HWND)windows[i], &pid );
+        pos += snprintf( buffer + pos, sizeof(buffer) - pos, "%s%p pid %u%s%s", i ? ", " : "",
+                         (HWND)windows[i], (unsigned int)pid, left_out[i] ? " " : "", left_out[i] ? left_out[i] : "" );
+    }
+    w32ios_log( "z-order from pid %u, desktop %p: %s", (unsigned int)GetCurrentProcessId(), desktop,
+                n ? buffer : "no windows" );
+}
+
 /* Tells the bridge the top-level windows it gets frames for (visible, not minimized), topmost
- * first, when that list changed (any process's windows: all share the one desktop). gone: a
- * window being destroyed, left out. Runs on the Wine thread with no win32u lock held; the hook
- * is called under order_lock so two threads' lists reach the bridge in the order they were taken. */
+ * first, when that list changed. The list is the server's: the children of the caller's desktop
+ * window in z-order, every process's, with each one's style asked from the server (another
+ * process's window has no client object here). All pseudo-processes share this one win32u, so
+ * the last list is app-wide. gone: a window being destroyed, left out. Runs on the Wine thread
+ * with no win32u lock held; the hook is called under order_lock so two threads' lists reach the
+ * bridge in the order they were taken. */
 static void report_toplevel_order( HWND gone )
 {
     uintptr_t windows[ORDER_MAX], now[ORDER_MAX];
+    const char *left_out[ORDER_MAX];
     unsigned char eligible[ORDER_MAX];
-    HWND hwnds[ORDER_MAX], *list;
+    HWND hwnds[ORDER_MAX], *list, desktop;
     int n = 0, count, i;
 
     if (!pgios_toplevel_order) return;
-    if (!(list = list_window_children( NtUserGetDesktopWindow() ))) return;
+    desktop = NtUserGetDesktopWindow();
+    if (!(list = list_window_children( desktop ))) return;
     for (n = 0; list[n] && n < ORDER_MAX; n++)
     {
-        DWORD style = get_window_long( list[n], GWL_STYLE );
-
         windows[n] = (uintptr_t)list[n];
-        eligible[n] = list[n] != gone && (style & WS_VISIBLE) && !(style & WS_MINIMIZE) && is_toplevel( list[n] );
+        left_out[n] = w32ios_order_left_out( list[n] == gone, get_window_long( list[n], GWL_STYLE ) );
+        eligible[n] = !left_out[n];
     }
     free( list );
     count = w32ios_order_build( windows, eligible, n, now, ORDER_MAX );
@@ -499,6 +524,9 @@ static void report_toplevel_order( HWND gone )
         order_last_count = count;
         for (i = 0; i < count; i++) hwnds[i] = (HWND)now[i];
         pgios_toplevel_order( hwnds, count );
+        pthread_mutex_unlock( &order_lock );
+        log_order( desktop, windows, left_out, n );
+        return;
     }
     pthread_mutex_unlock( &order_lock );
 }

@@ -4160,6 +4160,24 @@ void *ios_vm_image_base( const void *addr )
     return base;
 }
 
+/* spec 09 item 16: the same, with the image view's size (for reading its export directory) */
+void *ios_vm_image_range( const void *addr, SIZE_T *size )
+{
+    struct file_view *view;
+    sigset_t sigset;
+    void *base = NULL;
+
+    *size = 0;
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if ((view = find_view( addr, 0 )) && (view->protect & SEC_IMAGE))
+    {
+        base = view->base;
+        *size = view->size;
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return base;
+}
+
 /* round 6 (8): once per process, when it starts running (server.c) */
 void ios_vm_log_memory( BOOL wow64 )
 {
@@ -8233,6 +8251,8 @@ C_ASSERT( KERN_NO_SPACE == 3 && KERN_INVALID_ARGUMENT == 4 && KERN_FAILURE == 5 
 C_ASSERT( KERN_RESOURCE_SHORTAGE == 6 && KERN_NO_ACCESS == 8 );   /* ios_kr_name's values */
 
 static int ios_host_probe = IOS_PROBE_NOT_RUN;   /* set once at boot (virtual_init) */
+static BOOL ios_boot_walked;                      /* item 16: the boot walk worked ... */
+static ULONG64 ios_boot_free;                     /* ... and found this many free bytes */
 
 static int host_scan( void *ctx, uint64_t min_free, struct ios_vm_scan *scan )
 {
@@ -8290,24 +8310,68 @@ static void ios_vm_host_map_boot(void)
     if (ios_vm_scan( (ULONG_PTR)address_space_start, (ULONG_PTR)user_space_limit, IOS_BIG_RESERVE_SIZE,
                      IOS_BIG_RESERVE_SIZE, exe_window_region, NULL, &scan ))
         ios_host_probe = IOS_PROBE_NO_MAP;
-    else if (ios_vm_pick_range( scan.free, scan.free_count, IOS_VM_PROBE_SIZE, granularity_mask,
-                                (ULONG_PTR)address_space_start, IOS_VM_BAND_START, 0, &addr ) < 0)
-        ios_host_probe = IOS_PROBE_NO_RANGE;
     else
     {
-        vm_address_t at = (vm_address_t)addr;
+        /* item 16: what a 64-bit program is told it can use in all */
+        ios_boot_walked = TRUE;
+        ios_boot_free = scan.free_total;
 
-        /* never executable, not even as the maximum protection (spec 00 A1); given back at once */
-        kr = vm_map( mach_task_self(), &at, IOS_VM_PROBE_SIZE, 0, VM_FLAGS_FIXED, MEMORY_OBJECT_NULL, 0,
-                     FALSE, VM_PROT_NONE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_COPY );
-        if (!kr) vm_deallocate( mach_task_self(), at, IOS_VM_PROBE_SIZE );
-        ios_host_probe = kr ? IOS_PROBE_REFUSED : IOS_PROBE_OK;
+        if (ios_vm_pick_range( scan.free, scan.free_count, IOS_VM_PROBE_SIZE, granularity_mask,
+                               (ULONG_PTR)address_space_start, IOS_VM_BAND_START, 0, &addr ) < 0)
+            ios_host_probe = IOS_PROBE_NO_RANGE;
+        else
+        {
+            vm_address_t at = (vm_address_t)addr;
+
+            /* never executable, not even as the maximum protection (spec 00 A1); given back at once */
+            kr = vm_map( mach_task_self(), &at, IOS_VM_PROBE_SIZE, 0, VM_FLAGS_FIXED, MEMORY_OBJECT_NULL, 0,
+                         FALSE, VM_PROT_NONE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_COPY );
+            if (!kr) vm_deallocate( mach_task_self(), at, IOS_VM_PROBE_SIZE );
+            ios_host_probe = kr ? IOS_PROBE_REFUSED : IOS_PROBE_OK;
+        }
     }
     for (i = 0; i < scan.used_count && ios_host_probe != IOS_PROBE_NO_MAP; i++) host_run_tag( &scan.used[i] );
     if (ios_host_probe == IOS_PROBE_NO_MAP) snprintf( map, sizeof(map), "no walk (%u queries)", scan.queries );
     else ios_format_host_map( map, sizeof(map), &scan, 6, 6 );
     ios_format_probe( probe, sizeof(probe), ios_host_probe, addr, kr );
     ios_log( "[vm] host map: %s; %s\n", map, probe );
+}
+
+/***********************************************************************
+ *           ios_vm_address_space
+ *
+ * Spec 09 item 16: the private class PGIOS_SYSTEM_ADDRESS_SPACE_INFORMATION (system.c): available
+ * is the free host bytes now (a fresh walk, at most every IOS_SPACE_CACHE_MS), total the boot
+ * walk's free bytes, never less than available. STATUS_NOT_IMPLEMENTED without a boot walk or
+ * any walk since.
+ */
+NTSTATUS ios_vm_address_space( ULONG64 *total, ULONG64 *avail )
+{
+    static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    static ULONG64 free_now, taken_ms;   /* under mutex */
+    struct timespec ts;
+    ULONG64 now_ms;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (!ios_boot_walked) return STATUS_NOT_IMPLEMENTED;
+    clock_gettime( CLOCK_MONOTONIC, &ts );
+    now_ms = (ULONG64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 + 1;   /* never 0: 0 is "never taken" */
+    pthread_mutex_lock( &mutex );
+    if (!ios_vm_cache_fresh( now_ms, taken_ms, IOS_SPACE_CACHE_MS ))
+    {
+        struct ios_vm_scan scan;
+
+        /* only the total is wanted: no range is kept */
+        if (!host_scan( NULL, UINT64_MAX, &scan ))
+        {
+            free_now = scan.free_total;
+            taken_ms = now_ms;
+        }
+    }
+    if (taken_ms) ios_vm_space_figures( ios_boot_free, free_now, total, avail );
+    else status = STATUS_NOT_IMPLEMENTED;
+    pthread_mutex_unlock( &mutex );
+    return status;
 }
 
 /* after a failed request of 1 GB or more: the 4 largest free host ranges now */

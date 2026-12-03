@@ -359,6 +359,65 @@ void ios_files_lookup( const UNICODE_STRING *nt_name, NTSTATUS status, int api, 
 }
 
 /***********************************************************************
+ *           ios_log_vm_query
+ *
+ * Spec 09 item 16: a memory query of the calling program, what it was told and who asked: the Nt
+ * call's return address (the syscall frame's lr, which the dispatcher saves from the stub's x9)
+ * as module!export+offset. At most 2 lines per kind from distinct callers and 10 per process
+ * (ios_query_log_due), always on.
+ */
+static void describe_caller( struct ios_proc *proc, ULONG64 pc, char *buf, size_t len )
+{
+    char module[80], name[80];
+    SIZE_T size;
+    uint32_t off;
+    char *base;
+
+    if (!pc)
+    {
+        snprintf( buf, len, "?" );
+        return;
+    }
+    if (!(base = ios_vm_image_range( (void *)(ULONG_PTR)pc, &size )))
+    {
+        snprintf( buf, len, "pc %#llx (in no image)", (unsigned long long)pc );
+        return;
+    }
+    if (!ios_module_export_name( base, module, sizeof(module) ))
+    {
+        if (proc->pp_peb && base == (char *)ios_host_ptr( proc->pp_peb->ImageBaseAddress ))
+            snprintf( module, sizeof(module), "%s", proc->name );
+        else snprintf( module, sizeof(module), "the image at %p", base );
+    }
+    if (ios_pe_nearest_export( base, size, (uint32_t)(pc - (ULONG_PTR)base), name, sizeof(name), &off ))
+        snprintf( buf, len, "%s!%s+%#x", module, name, off );
+    else snprintf( buf, len, "%s+%#llx", module, (unsigned long long)(pc - (ULONG_PTR)base) );
+}
+
+void ios_log_vm_query( int kind, ULONG64 a, ULONG64 b, ULONG64 c )
+{
+    static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    struct ios_proc *proc = ios_proc_current();
+    const char *frame;
+    uint64_t values[3] = { a, b, c };
+    ULONG64 caller = 0;
+    char who[200], line[400];
+    int due;
+
+    if (!proc || !ios_current_teb()) return;
+    /* the frame's lr (IOS_FRAME_LR 0xf0 of ios_syscall_frame.h) */
+    if ((frame = (const char *)ntdll_get_thread_data()->syscall_frame))
+        caller = *(const ULONG64 *)(frame + 0xf0);
+    pthread_mutex_lock( &mutex );
+    due = ios_query_log_due( &proc->vm_queries, kind, caller );
+    pthread_mutex_unlock( &mutex );
+    if (!due) return;
+    describe_caller( proc, caller, who, sizeof(who) );
+    ios_log( "%s\n", ios_query_line( line, sizeof(line), proc->serial, kind, values, who ));
+}
+
+
+/***********************************************************************
  *           ios_log_named_object
  *
  * The named objects a program asks for (with app spec 36 clarification 41 step 2; test builds

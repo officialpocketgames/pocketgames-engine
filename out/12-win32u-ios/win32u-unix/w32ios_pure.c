@@ -238,6 +238,15 @@ int w32ios_order_changed( const uintptr_t *last, int last_n, const uintptr_t *no
     return 0;
 }
 
+const char *w32ios_order_left_out( int being_destroyed, uint32_t style )
+{
+    if (being_destroyed) return "destroyed";
+    if (!(style & 0x10000000u /* WS_VISIBLE */)) return "hidden";
+    if (style & 0x20000000u /* WS_MINIMIZE */) return "minimized";
+    if (style & 0x40000000u /* WS_CHILD */) return "child";
+    return NULL;
+}
+
 int w32ios_caps_call( int cap, int *partner, int *is_height )
 {
     static const int pairs[][3] =

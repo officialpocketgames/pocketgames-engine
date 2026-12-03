@@ -3,7 +3,8 @@
 //
 // Spec 19 Part C: host tests of Part A's pure code, the headers that pe/ shares with its DLLs:
 // the tick conversion (A1), the 2 GB clamp rule (A3), the minidump header (A6), nsi's decisions
-// and pending-request state machine (A9) and the services autostart rule (A10).
+// and pending-request state machine (A9), the services autostart rule (A10) and
+// GlobalMemoryStatusEx's virtual figures from ntdll's private class (A29).
 
 #include <stddef.h>
 #include <stdio.h>
@@ -11,6 +12,22 @@
 
 #include "tick_convert.h"
 #include "memstatus_clamp.h"
+#include "memstatus_virtual.h"
+
+/* A29: the class's number and layout come from the contract's Section C; the contract names a
+ * few Win32 types, which its includer declares (as its header says) */
+#include <stdint.h>
+typedef void *HWND;
+typedef void *HCURSOR;
+typedef unsigned int UINT;
+typedef int INT;
+typedef int BOOL;
+typedef uint32_t DWORD;
+typedef int32_t WINELONG;
+typedef struct { WINELONG left, top, right, bottom; } RECT;
+struct window_rects;
+struct window_surface;
+#include "wine_unix_contract.h"
 #include "minidump_header.h"
 #include "autostart.h"
 #include "compile_failure_log.h"
@@ -123,6 +140,40 @@ static void test_memclamp(void)
 
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
         CHECK_EQ_U( memstatus_clamp_to_2gb( cases[i].laa, cases[i].total ), cases[i].clamp );
+}
+
+/* ---- A29: GlobalMemoryStatusEx's virtual figures from ntdll's private class ---- */
+
+_Static_assert( MEMSTATUS_ADDRESS_SPACE_CLASS == PGIOS_SYSTEM_ADDRESS_SPACE_INFORMATION, "class number" );
+_Static_assert( sizeof(struct memstatus_address_space) == sizeof(struct pgios_address_space), "size" );
+_Static_assert( offsetof(struct memstatus_address_space, total_virtual) ==
+                offsetof(struct pgios_address_space, total_virtual), "total_virtual" );
+_Static_assert( offsetof(struct memstatus_address_space, avail_virtual) ==
+                offsetof(struct pgios_address_space, avail_virtual), "avail_virtual" );
+
+static void test_memstatus_virtual(void)
+{
+    struct memstatus_address_space space = { 0xff4000000ull, 0x80000000ull };   /* 63.8 GB, 2 GB */
+
+    /* a successful answer of the right size: taken */
+    CHECK_EQ_U( sizeof(space), 16 );
+    CHECK_EQ_U( memstatus_use_address_space( 0, sizeof(space), &space ), 1 );
+    space.avail_virtual = space.total_virtual;
+    CHECK_EQ_U( memstatus_use_address_space( 0, sizeof(space), &space ), 1 );
+    space.avail_virtual = 0;
+    CHECK_EQ_U( memstatus_use_address_space( 0, sizeof(space), &space ), 1 );
+
+    /* anything else keeps upstream's figures: an error (a 32-bit caller, no host map, another
+     * ntdll), a short answer, nothing in all, more available than in all */
+    space.avail_virtual = 0x80000000ull;
+    CHECK_EQ_U( memstatus_use_address_space( (long)0xc0000003, sizeof(space), &space ), 0 );   /* INVALID_INFO_CLASS */
+    CHECK_EQ_U( memstatus_use_address_space( (long)0xc0000004, sizeof(space), &space ), 0 );   /* LENGTH_MISMATCH */
+    CHECK_EQ_U( memstatus_use_address_space( 0, 8, &space ), 0 );
+    CHECK_EQ_U( memstatus_use_address_space( 0, 0, &space ), 0 );
+    space.total_virtual = 0;
+    CHECK_EQ_U( memstatus_use_address_space( 0, sizeof(space), &space ), 0 );
+    space.total_virtual = 0x40000000ull;
+    CHECK_EQ_U( memstatus_use_address_space( 0, sizeof(space), &space ), 0 );
 }
 
 /* ---- A6: the minidump header ---- */
@@ -1023,6 +1074,7 @@ int main(void)
 {
     test_tick();
     test_memclamp();
+    test_memstatus_virtual();
     test_minidump();
     test_nsi_switch();
     test_nsi_status();

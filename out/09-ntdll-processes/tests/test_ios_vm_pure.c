@@ -417,6 +417,67 @@ static void test_host_format(void)
     CHECK( !strcmp( ios_kr_name( 8 ), "KERN_NO_ACCESS" ) && ios_kr_name( 7 ) == NULL );
 }
 
+/* ---------- spec 09 item 16: the address space programs are told about ---------- */
+
+static void test_space_queries(void)
+{
+    struct ios_query_log log;
+    uint64_t total, avail, v[3];
+    char line[300];
+    int i, n;
+
+    /* total: the boot walk's free bytes, never less than what is free now */
+    ios_vm_space_figures( 0xff4000000ull, 0x80000000ull, &total, &avail );
+    CHECK( total == 0xff4000000ull && avail == 0x80000000ull );
+    ios_vm_space_figures( 0xff4000000ull, 0x1000000000ull, &total, &avail );
+    CHECK( total == 0x1000000000ull && avail == 0x1000000000ull );
+    ios_vm_space_figures( 0xff4000000ull, 0, &total, &avail );
+    CHECK( total == 0xff4000000ull && avail == 0 );
+
+    /* the 250 ms cache */
+    CHECK( !ios_vm_cache_fresh( 1000, 0, IOS_SPACE_CACHE_MS ) );      /* never taken */
+    CHECK( ios_vm_cache_fresh( 1000, 1000, IOS_SPACE_CACHE_MS ) );
+    CHECK( ios_vm_cache_fresh( 1249, 1000, IOS_SPACE_CACHE_MS ) );
+    CHECK( !ios_vm_cache_fresh( 1250, 1000, IOS_SPACE_CACHE_MS ) );
+    CHECK( !ios_vm_cache_fresh( 999, 1000, IOS_SPACE_CACHE_MS ) );    /* a clock that went back */
+
+    /* two lines per kind from distinct callers, ten in all */
+    memset( &log, 0, sizeof(log) );
+    CHECK( ios_query_log_due( &log, IOS_QUERY_BASIC, 0x7104900000ull ) );
+    CHECK( !ios_query_log_due( &log, IOS_QUERY_BASIC, 0x7104900000ull ) );   /* same caller */
+    CHECK( ios_query_log_due( &log, IOS_QUERY_BASIC, 0x7104900100ull ) );
+    CHECK( !ios_query_log_due( &log, IOS_QUERY_BASIC, 0x7104900200ull ) );   /* third caller */
+    CHECK( !ios_query_log_due( &log, IOS_QUERY_KINDS, 1 ) && !ios_query_log_due( &log, -1, 1 ) );
+    for (i = n = 0; i < 40; i++) n += ios_query_log_due( &log, IOS_QUERY_PERFORMANCE + i % 3, 0x1000 + i );
+    CHECK( n == 6 && log.lines == 8 );
+    memset( &log, 0, sizeof(log) );
+    for (i = n = 0; i < 40; i++) n += ios_query_log_due( &log, i % IOS_QUERY_KINDS, 0x2000 + i );
+    CHECK( n == IOS_QUERY_LINES && log.lines == IOS_QUERY_LINES );
+
+    /* the lines */
+    v[0] = 0x10000; v[1] = 0x7fffffffffull; v[2] = 7655ull << 20;
+    ios_query_line( line, sizeof(line), 17, IOS_QUERY_BASIC, v, "kernelbase.dll!GlobalMemoryStatusEx+0x5c" );
+    CHECK_STR( line, "[vm] process 17 query SystemBasicInformation: lowest 0x10000, highest 0x7fffffffff, "
+               "physical 7655 MB from kernelbase.dll!GlobalMemoryStatusEx+0x5c" );
+    ios_query_line( line, sizeof(line), 17, IOS_QUERY_EMULATION_BASIC, v, NULL );
+    CHECK_STR( line, "[vm] process 17 query SystemEmulationBasicInformation: lowest 0x10000, highest "
+               "0x7fffffffff, physical 7655 MB from ?" );
+    v[0] = 4270ull << 20; v[1] = (7655ull << 20) + 0x1000; v[2] = 3385ull << 20;
+    ios_query_line( line, sizeof(line), 3, IOS_QUERY_PERFORMANCE, v, "kernelbase.dll+0x1234" );
+    CHECK_STR( line, "[vm] process 3 query SystemPerformanceInformation: available 4270 MB, commit limit "
+               "7655 MB, committed 3385 MB from kernelbase.dll+0x1234" );
+    v[0] = 701ull << 20; v[1] = 0x7f00000000ull;
+    ios_query_line( line, sizeof(line), 3, IOS_QUERY_VM_COUNTERS, v, "game.exe!main+0x10" );
+    CHECK_STR( line, "[vm] process 3 query ProcessVmCounters: working set 701 MB, virtual size 520192 MB "
+               "from game.exe!main+0x10" );
+    v[0] = 0xff4000000ull; v[1] = 0x80000000ull;
+    ios_query_line( line, sizeof(line), 3, IOS_QUERY_ADDRESS_SPACE, v, "kernelbase.dll!GlobalMemoryStatusEx+0x80" );
+    CHECK_STR( line, "[vm] process 3 query address space (private class): total 63.8 GB, available 2.0 GB "
+               "from kernelbase.dll!GlobalMemoryStatusEx+0x80" );
+    ios_query_line( line, sizeof(line), 3, IOS_QUERY_KINDS, v, "x" );
+    CHECK_STR( line, "" );
+}
+
 /* ---------- spec 09 round 6 item 8: physical memory ---------- */
 
 static void test_mem_figures(void)
@@ -1004,6 +1065,50 @@ static void build_pe( unsigned char *img, int pe32plus )
     img[0x540] = 1; img[0x542] = 0;     /* name 0 -> ordinal 1, name 1 -> ordinal 0 */
     strcpy( (char *)img + 0x600, "ios_teb_tsd_offset" );
     strcpy( (char *)img + 0x620, "RtlWow64SuspendThread" );
+}
+
+/* spec 09 item 16: the export at or below an address, for the caller of a memory query */
+static void test_pe_nearest_export(void)
+{
+    static unsigned char img[0x1000];
+    char name[64];
+    uint32_t off = 0;
+
+    build_pe( img, 1 );
+    pe_put32( img + 0x400 + 20, 2 );    /* NumberOfFunctions */
+    CHECK( ios_pe_nearest_export( img, sizeof(img), 0x850, name, sizeof(name), &off ) );
+    CHECK_STR( name, "RtlWow64SuspendThread" );
+    CHECK( off == 0x50 );
+    CHECK( ios_pe_nearest_export( img, sizeof(img), 0x900, name, sizeof(name), &off ) );
+    CHECK_STR( name, "ios_teb_tsd_offset" );
+    CHECK( off == 0 );
+    CHECK( ios_pe_nearest_export( img, sizeof(img), 0xf00, name, sizeof(name), &off ) && off == 0x600 );
+    CHECK( !ios_pe_nearest_export( img, sizeof(img), 0x7ff, name, sizeof(name), &off ) );   /* below all */
+    build_pe( img, 0 );                 /* PE32 */
+    pe_put32( img + 0x400 + 20, 2 );
+    CHECK( ios_pe_nearest_export( img, sizeof(img), 0x904, name, sizeof(name), &off ) && off == 4 );
+
+    /* a short buffer cuts the name */
+    CHECK( ios_pe_nearest_export( img, sizeof(img), 0x904, name, 8, &off ) );
+    CHECK_STR( name, "ios_teb" );
+
+    /* broken images: an ordinal past NumberOfFunctions, a name past the end, a forwarder */
+    build_pe( img, 1 );
+    pe_put32( img + 0x400 + 20, 1 );    /* only function 0 (0x800) */
+    CHECK( ios_pe_nearest_export( img, sizeof(img), 0x950, name, sizeof(name), &off ) );
+    CHECK_STR( name, "RtlWow64SuspendThread" );   /* the name for ordinal 1 is left out */
+    pe_put32( img + 0x400 + 20, 2 );
+    pe_put32( img + 0x524, 0x2000 );    /* name 1 outside the image */
+    CHECK( !ios_pe_nearest_export( img, sizeof(img), 0x850, name, sizeof(name), &off ) );
+    build_pe( img, 1 );
+    pe_put32( img + 0x400 + 20, 2 );
+    pe_put32( img + 0x504, 0x420 );     /* function 1 inside the export directory: a forwarder */
+    CHECK( ios_pe_nearest_export( img, sizeof(img), 0x850, name, sizeof(name), &off ) );
+    CHECK_STR( name, "RtlWow64SuspendThread" );
+    CHECK( !ios_pe_nearest_export( img, 0x480, 0x850, name, sizeof(name), &off ) );   /* cut image */
+    CHECK( !ios_pe_nearest_export( NULL, sizeof(img), 0x850, name, sizeof(name), &off ) );
+    img[0] = 'X';
+    CHECK( !ios_pe_nearest_export( img, sizeof(img), 0x850, name, sizeof(name), &off ) );
 }
 
 static void test_pe_export(void)
@@ -1836,6 +1941,8 @@ int main(void)
     test_host_pick();
     test_host_place();
     test_host_format();
+    test_space_queries();
+    test_pe_nearest_export();
     test_mem_figures();
     test_wow_stack_guard();
     test_laa();

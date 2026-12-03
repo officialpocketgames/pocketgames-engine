@@ -753,6 +753,44 @@ static void test_toplevel_order( void )
     CHECK_EQ( m.calls, 6 );
 }
 
+/* the list from the server's desktop children: two processes' windows interleaved */
+static void test_toplevel_order_two_processes( void )
+{
+    const uint32_t shown = 0x10CF0000, hidden_style = 0x00CF0000, minimized = 0x30CF0000, popup = 0x90000000;
+    /* topmost first: the game (pid 116), the launcher's hidden tray window (pid 64), the game's
+     * hidden helper (116), the launcher (64), a minimized window of 64, the game's splash popup */
+    const uintptr_t windows[6] = { 0x2009a, 0x1008c, 0x200b0, 0x1007e, 0x10090, 0x200c4 };
+    const uint32_t styles[6] = { shown, hidden_style, hidden_style, shown, minimized, popup };
+    const char *left_out[6];
+    unsigned char eligible[6];
+    uintptr_t out[6], last[6];
+    int i, count, last_n;
+
+    for (i = 0; i < 6; i++) { left_out[i] = w32ios_order_left_out( 0, styles[i] ); eligible[i] = !left_out[i]; }
+    count = w32ios_order_build( windows, eligible, 6, out, 6 );
+    /* the game's activation reports its window above the launcher's, whatever process asks */
+    CHECK_EQ( count, 3 );
+    CHECK( out[0] == 0x2009a && out[1] == 0x1007e && out[2] == 0x200c4 );
+    CHECK( !strcmp( left_out[1], "hidden" ) && !strcmp( left_out[4], "minimized" ) );
+    CHECK( !w32ios_order_left_out( 0, popup ) );
+    CHECK( !strcmp( w32ios_order_left_out( 0, 0x50000000 ), "child" ) );
+    CHECK( !strcmp( w32ios_order_left_out( 1, shown ), "destroyed" ) );
+
+    /* the launcher's process asks next, same server list: no change, no call */
+    memcpy( last, out, count * sizeof(out[0]) );
+    last_n = count;
+    CHECK( !w32ios_order_changed( last, last_n, out, count ) );
+    /* the launcher's window comes to the top (a click): changed */
+    {
+        const uintptr_t raised[3] = { 0x1007e, 0x2009a, 0x200c4 };
+        CHECK( w32ios_order_changed( last, last_n, raised, 3 ) );
+    }
+    /* the game's window is destroyed: the launcher stays */
+    eligible[0] = !w32ios_order_left_out( 1, styles[0] );
+    count = w32ios_order_build( windows, eligible, 6, out, 6 );
+    CHECK( count == 2 && out[0] == 0x1007e && out[1] == 0x200c4 );
+}
+
 static void test_pp_table( void )
 {
     static struct w32ios_pp_table table;
@@ -1128,6 +1166,7 @@ int main( void )
     test_desktop_at_user32_init();
     test_screen_log();
     test_toplevel_order();
+    test_toplevel_order_two_processes();
     test_client_procs();
     test_builtin_action();
     test_ceiling();

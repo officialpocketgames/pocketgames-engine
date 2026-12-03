@@ -130,6 +130,9 @@ int w32ios_order_build( const uintptr_t *windows, const unsigned char *eligible,
 /* Whether the list now differs from the one last reported (last_n < 0: none reported yet, so an
  * empty list isn't reported either). */
 int w32ios_order_changed( const uintptr_t *last, int last_n, const uintptr_t *now, int now_n );
+/* Why a child of the desktop is left out of that list, from the server's style (any process's
+ * window): "destroyed", "hidden", "minimized" or "child"; NULL when it's in. */
+const char *w32ios_order_left_out( int being_destroyed, uint32_t style );
 
 /* B1: the allocation ceiling of a thread. A WoW64 thread gets the guest ceiling OR 0x7fffffff;
  * every other thread 0. */

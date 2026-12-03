@@ -164,6 +164,8 @@ struct ios_proc
     BOOL                       session_lost;
     int                        end_reported;  /* item 14: wine_launched_process_did_exit ran for it */
     unsigned int               object_lines;  /* "[obj]" lines written (ios_log_named_object) */
+    struct ios_query_log       vm_queries;    /* spec 09 item 16: memory queries logged
+                                                 (ios_log_vm_query, under its mutex) */
 };
 
 /* ---- interfaces/wine_unix_contract.h, the names this library shares with the app ---- */
@@ -325,6 +327,12 @@ extern int ios_mach_thread_suspend( unsigned int port );   /* 0 when suspended *
 extern int ios_mach_thread_sp( unsigned int port, unsigned long long *sp, unsigned long long *pc );   /* round 4, item 14 */
 /* spec 09 item 14 (virtual.c): the base of the image view holding the host address, or NULL */
 extern void *ios_vm_image_base( const void *addr );
+/* spec 09 item 16: the same with the view's size (*size 0 when NULL) (virtual.c); the address
+ * space a 64-bit program can use, for the private class (virtual.c; STATUS_NOT_IMPLEMENTED
+ * without a boot host map); one memory query's line, values per enum ios_vm_query (ios_exit.c) */
+extern void *ios_vm_image_range( const void *addr, SIZE_T *size );
+extern NTSTATUS ios_vm_address_space( ULONG64 *total, ULONG64 *avail );
+extern void ios_log_vm_query( int kind, ULONG64 a, ULONG64 b, ULONG64 c );
 
 /* memory hooks (spec 10, at the end of virtual.c) */
 extern NTSTATUS ios_mem_reserve_wow_window( struct ios_proc *proc );

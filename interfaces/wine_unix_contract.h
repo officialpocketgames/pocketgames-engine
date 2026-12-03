@@ -266,6 +266,17 @@ struct pgios_gamepad_vibration {
     uint16_t right;   /* wRightMotorSpeed */
 };
 
+/* A Wine-private NtQuerySystemInformation class (like upstream's SystemWineVersionInformation,
+ * 1000), between ntdll's unix side and the Windows-side kernelbase (spec 09 item 16, spec 19
+ * A29): the address space a 64-bit program can really use. The buffer is exactly this struct
+ * (16 bytes, no padding); a 32-bit caller, or a session whose boot host map failed, gets
+ * STATUS_INVALID_INFO_CLASS. kernelbase/memstatus_virtual.h repeats the number and layout. */
+#define PGIOS_SYSTEM_ADDRESS_SPACE_INFORMATION 1001
+struct pgios_address_space {
+    uint64_t total_virtual;   /* free bytes the boot host map found, never less than avail_virtual */
+    uint64_t avail_virtual;   /* free bytes now (at most 250 ms old) */
+};
+
 /* ================= Section D: environment the unix side reads =================
  * The app bridge sets these before __wine_main (names are fixed by the unix side):
  *   WINEPREFIX, HOME            the prefix directory

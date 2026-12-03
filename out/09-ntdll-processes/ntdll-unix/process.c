@@ -1776,6 +1776,14 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
         break;
     }
 
+#ifdef WINE_IOS
+    /* MYIOSDECK (spec 09 item 16): which memory figures a program reads about itself */
+    if (!ret && info && class == ProcessVmCounters && handle == GetCurrentProcess() && size >= sizeof(VM_COUNTERS))
+    {
+        const VM_COUNTERS *vmc = info;
+        ios_log_vm_query( IOS_QUERY_VM_COUNTERS, vmc->WorkingSetSize, vmc->VirtualSize, 0 );
+    }
+#endif
     if (ret_len) *ret_len = len;
     return ret;
 }

@@ -88,6 +88,9 @@
 #include "wine/debug.h"
 #ifdef WINE_IOS
 #include "ios_hwident.h"  /* MYIOSDECK (spec 09 Part F2) */
+#ifdef WINE_IOS
+#include "wine_unix_contract.h"   /* MYIOSDECK (spec 09 item 16): PGIOS_SYSTEM_ADDRESS_SPACE_INFORMATION */
+#endif
 #endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(ntdll);
@@ -3321,6 +3324,59 @@ C_ASSERT( sizeof(struct process_info) <= sizeof(SYSTEM_PROCESS_INFORMATION) );
     return ret;
 }
 
+#ifdef WINE_IOS
+/* MYIOSDECK (spec 09 item 16): the private class PGIOS_SYSTEM_ADDRESS_SPACE_INFORMATION, the
+ * address space a 64-bit program can really use (kernelbase's GlobalMemoryStatusEx, spec 19
+ * A29); STATUS_INVALID_INFO_CLASS for a 32-bit program or without the boot host map */
+static NTSTATUS ios_query_address_space( void *info, ULONG size, ULONG *ret_size )
+{
+    struct pgios_address_space space;
+    ULONG64 total, avail;
+
+    if (ret_size) *ret_size = 0;
+    if (is_wow64() || ios_vm_address_space( &total, &avail )) return STATUS_INVALID_INFO_CLASS;
+    if (ret_size) *ret_size = sizeof(space);
+    if (size != sizeof(space)) return STATUS_INFO_LENGTH_MISMATCH;
+    if (!info) return STATUS_ACCESS_VIOLATION;
+    space.total_virtual = total;
+    space.avail_virtual = avail;
+    memcpy( info, &space, sizeof(space) );
+    ios_log_vm_query( IOS_QUERY_ADDRESS_SPACE, total, avail, 0 );
+    return STATUS_SUCCESS;
+}
+
+/* MYIOSDECK (spec 09 item 16): which memory figures a program reads, and what it was told */
+static void ios_log_system_query( SYSTEM_INFORMATION_CLASS class, const void *info, ULONG size )
+{
+    switch (class)
+    {
+    case SystemBasicInformation:
+    case SystemEmulationBasicInformation:
+    {
+        const SYSTEM_BASIC_INFORMATION *sbi = info;
+
+        if (size < sizeof(*sbi)) return;
+        ios_log_vm_query( class == SystemBasicInformation ? IOS_QUERY_BASIC : IOS_QUERY_EMULATION_BASIC,
+                          (ULONG_PTR)sbi->LowestUserAddress, (ULONG_PTR)sbi->HighestUserAddress,
+                          (ULONG64)sbi->MmNumberOfPhysicalPages * sbi->PageSize );
+        return;
+    }
+    case SystemPerformanceInformation:
+    {
+        const SYSTEM_PERFORMANCE_INFORMATION *perf = info;
+
+        if (size < sizeof(*perf)) return;
+        ios_log_vm_query( IOS_QUERY_PERFORMANCE, (ULONG64)perf->AvailablePages * page_size,
+                          (ULONG64)perf->TotalCommitLimit * page_size,
+                          (ULONG64)perf->TotalCommittedPages * page_size );
+        return;
+    }
+    default:
+        return;
+    }
+}
+#endif
+
 /******************************************************************************
  *              NtQuerySystemInformation  (NTDLL.@)
  */
@@ -3341,6 +3397,9 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
         NTSTATUS status;
         if (ios_s17_query_futex_queues( info, size, ret_size, &status )) return status;
     }
+    /* MYIOSDECK (spec 09 item 16) */
+    if ((ULONG)class == PGIOS_SYSTEM_ADDRESS_SPACE_INFORMATION)
+        return ios_query_address_space( info, size, ret_size );
 #endif
 
     switch (class)
@@ -4080,6 +4139,9 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
         ret = STATUS_INVALID_INFO_CLASS;
     }
 
+#ifdef WINE_IOS
+    if (!ret && info) ios_log_system_query( class, info, size );   /* MYIOSDECK (spec 09 item 16) */
+#endif
     if (ret_size) *ret_size = len;
     return ret;
 }

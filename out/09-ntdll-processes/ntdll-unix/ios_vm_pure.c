@@ -363,6 +363,135 @@ char *ios_format_probe( char *buf, size_t len, int probe, uint64_t addr, int kr 
     return buf;
 }
 
+/* ---------- spec 09 item 16 ---------- */
+
+static uint32_t pe_read32( const unsigned char *p );                 /* below, with ios_pe_find_export */
+static int pe_range_ok( size_t size, uint64_t off, uint64_t len );
+
+void ios_vm_space_figures( uint64_t boot_free, uint64_t now_free, uint64_t *total, uint64_t *avail )
+{
+    *avail = now_free;
+    *total = boot_free > now_free ? boot_free : now_free;
+}
+
+int ios_vm_cache_fresh( uint64_t now, uint64_t at, uint64_t max_age )
+{
+    return at && now >= at && now - at < max_age;
+}
+
+int ios_query_log_due( struct ios_query_log *log, int kind, uint64_t caller )
+{
+    unsigned int i;
+
+    if (kind < 0 || kind >= IOS_QUERY_KINDS || log->lines >= IOS_QUERY_LINES) return 0;
+    for (i = 0; i < log->count[kind]; i++) if (log->callers[kind][i] == caller) return 0;
+    if (log->count[kind] >= IOS_QUERY_PER_KIND) return 0;
+    log->callers[kind][log->count[kind]++] = caller;
+    log->lines++;
+    return 1;
+}
+
+char *ios_query_line( char *buf, size_t len, unsigned int process, int kind, const uint64_t *values,
+                      const char *caller )
+{
+    static const char * const names[IOS_QUERY_KINDS] =
+    {
+        "SystemBasicInformation", "SystemEmulationBasicInformation", "SystemPerformanceInformation",
+        "ProcessVmCounters", "address space (private class)"
+    };
+    unsigned long long whole, whole2;
+    unsigned int tenth, tenth2;
+    size_t pos = 0;
+
+    if (!len) return buf;
+    buf[0] = 0;
+    if (kind < 0 || kind >= IOS_QUERY_KINDS) return buf;
+    append( buf, len, &pos, "[vm] process %u query %s: ", process, names[kind] );
+    switch (kind)
+    {
+    case IOS_QUERY_BASIC:
+    case IOS_QUERY_EMULATION_BASIC:
+        append( buf, len, &pos, "lowest %#llx, highest %#llx, physical %llu MB", (unsigned long long)values[0],
+                (unsigned long long)values[1], (unsigned long long)(values[2] >> 20) );
+        break;
+    case IOS_QUERY_PERFORMANCE:
+        append( buf, len, &pos, "available %llu MB, commit limit %llu MB, committed %llu MB",
+                (unsigned long long)(values[0] >> 20), (unsigned long long)(values[1] >> 20),
+                (unsigned long long)(values[2] >> 20) );
+        break;
+    case IOS_QUERY_VM_COUNTERS:
+        append( buf, len, &pos, "working set %llu MB, virtual size %llu MB", (unsigned long long)(values[0] >> 20),
+                (unsigned long long)(values[1] >> 20) );
+        break;
+    default:
+        gb( values[0], &whole, &tenth );
+        gb( values[1], &whole2, &tenth2 );
+        append( buf, len, &pos, "total %llu.%u GB, available %llu.%u GB", whole, tenth, whole2, tenth2 );
+        break;
+    }
+    append( buf, len, &pos, " from %s", caller ? caller : "?" );
+    return buf;
+}
+
+/* the export directory of a mapped PE image: 1 with its RVA and size */
+static int pe_exports( const unsigned char *base, size_t size, uint32_t *exp_rva, uint32_t *exp_size )
+{
+    uint32_t nt_off, magic_off, dir_off;
+
+    if (!base || !pe_range_ok( size, 0, 0x40 ) || base[0] != 'M' || base[1] != 'Z') return 0;
+    nt_off = pe_read32( base + 0x3c );
+    if (!pe_range_ok( size, nt_off, 24 + 2 )) return 0;
+    if (base[nt_off] != 'P' || base[nt_off + 1] != 'E' || base[nt_off + 2] || base[nt_off + 3]) return 0;
+    magic_off = nt_off + 24;
+    switch (base[magic_off] | (base[magic_off + 1] << 8))
+    {
+    case 0x20b: dir_off = magic_off + 112; break;  /* PE32+ */
+    case 0x10b: dir_off = magic_off + 96; break;   /* PE32 */
+    default: return 0;
+    }
+    if (!pe_range_ok( size, dir_off, 8 )) return 0;
+    *exp_rva = pe_read32( base + dir_off );
+    *exp_size = pe_read32( base + dir_off + 4 );
+    return *exp_rva && *exp_size >= 40 && pe_range_ok( size, *exp_rva, *exp_size );
+}
+
+int ios_pe_nearest_export( const void *image, size_t size, uint32_t rva, char *name, size_t len,
+                           uint32_t *offset )
+{
+    const unsigned char *base = image, *exports;
+    uint32_t exp_rva, exp_size, count, funcs, names, ords, nfuncs, i, best_rva = 0, best_name = 0;
+    int found = 0;
+
+    if (!len || !pe_exports( base, size, &exp_rva, &exp_size )) return 0;
+    exports = base + exp_rva;
+    nfuncs = pe_read32( exports + 20 );  /* NumberOfFunctions */
+    count = pe_read32( exports + 24 );   /* NumberOfNames */
+    funcs = pe_read32( exports + 28 );
+    names = pe_read32( exports + 32 );
+    ords = pe_read32( exports + 36 );
+    if (!pe_range_ok( size, names, (uint64_t)count * 4 ) || !pe_range_ok( size, ords, (uint64_t)count * 2 ) ||
+        !pe_range_ok( size, funcs, (uint64_t)nfuncs * 4 ))
+        return 0;
+    for (i = 0; i < count; i++)
+    {
+        unsigned int ordinal = base[ords + 2 * (size_t)i] | (base[ords + 2 * (size_t)i + 1] << 8);
+        uint32_t func_rva;
+
+        if (ordinal >= nfuncs) continue;
+        func_rva = pe_read32( base + funcs + 4 * (size_t)ordinal );
+        if (!func_rva || func_rva > rva) continue;
+        if (func_rva >= exp_rva && func_rva - exp_rva < exp_size) continue;   /* forwarder */
+        if (found && func_rva <= best_rva) continue;
+        best_rva = func_rva;
+        best_name = pe_read32( base + names + 4 * (size_t)i );
+        found = 1;
+    }
+    if (!found || best_name >= size || !memchr( base + best_name, 0, size - best_name )) return 0;
+    snprintf( name, len, "%s", (const char *)(base + best_name) );
+    *offset = rva - best_rva;
+    return 1;
+}
+
 int ios_line_budget_take( unsigned int *count, unsigned int max )
 {
     if (*count >= max) return 0;

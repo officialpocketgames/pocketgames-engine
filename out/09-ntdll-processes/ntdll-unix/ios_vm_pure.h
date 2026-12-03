@@ -121,6 +121,51 @@ char *ios_format_host_map( char *buf, size_t len, const struct ios_vm_scan *scan
                            unsigned int max_free, unsigned int max_used );
 char *ios_format_probe( char *buf, size_t len, int probe, uint64_t addr, int kr );
 
+/* ---------- spec 09 item 16: the address space programs are told about ----------
+ *
+ * ios_vm_space_figures: the private class's answer (interfaces/wine_unix_contract.h,
+ * PGIOS_SYSTEM_ADDRESS_SPACE_INFORMATION): available is the free host bytes now, total the boot
+ * host map's free bytes, never less than available. ios_vm_cache_fresh: whether a figure taken at
+ * `at` (0: never) is still good at `now` (same unit, max_age at most old). */
+#define IOS_SPACE_CACHE_MS 250
+void ios_vm_space_figures( uint64_t boot_free, uint64_t now_free, uint64_t *total, uint64_t *avail );
+int ios_vm_cache_fresh( uint64_t now, uint64_t at, uint64_t max_age );
+
+/* Which memory queries a process makes: at most IOS_QUERY_PER_KIND lines per kind, from distinct
+ * callers, and IOS_QUERY_LINES in all. ios_query_log_due records the call and says whether to
+ * write its line (the caller serialises calls on one log). */
+enum ios_vm_query
+{
+    IOS_QUERY_BASIC,             /* SystemBasicInformation: lowest, highest, physical bytes */
+    IOS_QUERY_EMULATION_BASIC,   /* SystemEmulationBasicInformation: the same */
+    IOS_QUERY_PERFORMANCE,       /* SystemPerformanceInformation: available, commit limit,
+                                    committed (bytes) */
+    IOS_QUERY_VM_COUNTERS,       /* ProcessVmCounters of the own process: working set, virtual
+                                    size (bytes) */
+    IOS_QUERY_ADDRESS_SPACE,     /* the private class: total, available (bytes) */
+    IOS_QUERY_KINDS
+};
+#define IOS_QUERY_PER_KIND 2
+#define IOS_QUERY_LINES    10
+struct ios_query_log
+{
+    unsigned int lines;
+    unsigned int count[IOS_QUERY_KINDS];
+    uint64_t     callers[IOS_QUERY_KINDS][IOS_QUERY_PER_KIND];
+};
+int ios_query_log_due( struct ios_query_log *log, int kind, uint64_t caller );
+
+/* "[vm] process <n> query <kind name>: <values> from <caller>"; values as listed above (3 for the
+ * first three kinds, 2 for the others). Returns buf. */
+char *ios_query_line( char *buf, size_t len, unsigned int process, int kind, const uint64_t *values,
+                      const char *caller );
+
+/* the named export of the PE image mapped at image (size bytes) with the highest address at or
+ * below rva: 1 with its name (cut to len) and *offset = rva - its address, or 0 (none, or a
+ * broken image; everything is bounds-checked; forwarders are left out) */
+int ios_pe_nearest_export( const void *image, size_t size, uint32_t rva, char *name, size_t len,
+                           uint32_t *offset );
+
 /* Spec 09 round 6 item 8: the physical-memory figures every report gives, in pages of page_size
  * (4 KB). memsize: hw.memsize (0: not known; then the app's share stands in for it); app_avail:
  * what iOS lets this app still use (os_proc_available_memory; 0: not known, then all of it).
