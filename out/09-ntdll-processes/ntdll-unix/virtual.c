@@ -324,6 +324,12 @@ static void ios_log_mem( int op, const void *base, SIZE_T size, ULONG type, ULON
 static BOOL ios_vm_header_write_refused( struct file_view *view, char *base, SIZE_T size, ULONG new_prot );
 static void ios_vm_header_base_check( struct file_view *view, char *base, SIZE_T size, ULONG new_prot );
 static void ios_vm_set_header_base( void *module, IMAGE_NT_HEADERS *nt );
+/* spec 09 round 6 item 15: large allocations in the largest free host range */
+static void *ios_vm_host_range_alloc( size_t host_size, int unix_prot, size_t align_mask );
+static void ios_vm_host_map_boot(void);
+static void ios_vm_log_free_now(void);
+static __thread int ios_last_placement;   /* enum ios_vm_placed: where this thread's last map_view
+                                             put a request, for the [vm] reserve line */
 #endif
 
 static inline BOOL is_beyond_limit( const void *addr, size_t size, const void *limit )
@@ -2444,6 +2450,7 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
     {
         ULONG_PTR lowfirst_high = 0;
 
+        ios_last_placement = IOS_PLACED_OTHER;
         if ((status = ios_vm_translate( &base, size, &limit_low, &limit_high, &lowfirst_high )))
             return status;
         if (lowfirst_high && !base)
@@ -2495,6 +2502,23 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
             goto done;
         }
 
+#ifdef WINE_IOS
+        /* MYIOSDECK (spec 09 round 6 item 15): what iOS would place, if large and a 64-bit
+         * process's, goes to the largest free host range instead (iOS put every large mapping
+         * above 0x7000000000, about 62 GB shared by the whole session); nothing fits: as before */
+        {
+            struct ios_proc *proc = ios_proc_current();
+
+            if (ios_vm_host_range_wanted( proc && proc->wow_base, size ) &&
+                (ptr = ios_vm_host_range_alloc( host_size, unix_prot, align_mask )))
+            {
+                TRACE( "got mem in a host range %p-%p\n", ptr, (char *)ptr + size );
+                ios_last_placement = IOS_PLACED_HOST;
+                goto done;
+            }
+            ios_last_placement = IOS_PLACED_IOS;
+        }
+#endif
         for (;;)
         {
             if ((ptr = anon_mmap_alloc( view_size, unix_prot )) == MAP_FAILED)
@@ -4073,6 +4097,7 @@ void virtual_init(void)
     ios_boot_mark( "virtual memory: host page %zu, user space %p-%p, view tables at %p",
                    (size_t)host_page_size, address_space_start, address_space_limit, view_block_start );
     ios_vm_init_windows();
+    ios_vm_host_map_boot();   /* spec 09 round 6 item 15, once per app run */
     ios_boot_mark( "virtual memory ready" );
 #else
     /* make the DOS area accessible (except the low 64K) to hide bugs in broken apps like Excel 2003 */
@@ -5775,8 +5800,10 @@ static void ios_log_alloc( void *base, SIZE_T size, ULONG type, ULONG protect, U
         if (ios_line_budget_take( &proc->big_reserve_lines, IOS_BIG_RESERVE_LINES ))
         {
             ios_alloc_log_flush( &proc->alloc_log, alloc_log_line, NULL );
+            /* item 15: the process, and where a success went (this thread's map_view) */
             ios_log( "%s\n", ios_big_reserve_line( line, sizeof(line), size, (ULONG_PTR)base, type, status,
-                                                   (ULONG_PTR)got ));
+                                                   (ULONG_PTR)got, proc->serial, ios_last_placement ));
+            if (status) ios_vm_log_free_now();
         }
         pthread_mutex_unlock( &alloc_log_mutex );
     }
@@ -5879,8 +5906,10 @@ NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR z
 {
     void *base = *ret;
     SIZE_T size = *size_ptr;
-    NTSTATUS status = nt_allocate_virtual_memory( process, ret, zero_bits, size_ptr, type, protect );
+    NTSTATUS status;
 
+    ios_last_placement = IOS_PLACED_OTHER;   /* item 15: set by this call's map_view */
+    status = nt_allocate_virtual_memory( process, ret, zero_bits, size_ptr, type, protect );
     if (process == NtCurrentProcess())
         ios_log_alloc( base, size, type, protect, zero_bits, FALSE, 0, 0, status, *ret, *size_ptr );
     return status;
@@ -6046,9 +6075,10 @@ NTSTATUS WINAPI NtAllocateVirtualMemoryEx( HANDLE process, PVOID *ret, SIZE_T *s
 {
     void *base = *ret;
     SIZE_T size = *size_ptr;
-    NTSTATUS status = nt_allocate_virtual_memory_ex( process, ret, size_ptr, type, protect,
-                                                     parameters, count );
+    NTSTATUS status;
 
+    ios_last_placement = IOS_PLACED_OTHER;   /* item 15: set by this call's map_view */
+    status = nt_allocate_virtual_memory_ex( process, ret, size_ptr, type, protect, parameters, count );
     if (process == NtCurrentProcess())
     {
         ULONG_PTR low = 0, high = 0, align = 0;
@@ -8186,6 +8216,108 @@ static BOOL exe_window_is_reserved( ULONG64 base, ULONG64 size )
     ios_exewin_walk_describe( &walk, line, sizeof(line) );
     ios_boot_mark( "%s", line );
     return ok;
+}
+
+
+/***********************************************************************
+ * Spec 09 round 6 item 15: large allocations in the largest free host range.
+ *
+ * The host map is walked with vm_region_64 (exe_window_region) from address_space_start to the
+ * user limit; a range is taken with vm_map(VM_FLAGS_FIXED) without VM_FLAGS_OVERWRITE
+ * (anon_mmap_tryfixed), so nothing anybody holds is ever replaced. At boot, one probe of 1 GB in
+ * the largest free range below IOS_VM_BAND_START says whether iOS maps there at all; until a probe
+ * succeeds, ranges below the band are never used.
+ */
+C_ASSERT( KERN_SUCCESS == 0 && KERN_INVALID_ADDRESS == 1 && KERN_PROTECTION_FAILURE == 2 );
+C_ASSERT( KERN_NO_SPACE == 3 && KERN_INVALID_ARGUMENT == 4 && KERN_FAILURE == 5 );
+C_ASSERT( KERN_RESOURCE_SHORTAGE == 6 && KERN_NO_ACCESS == 8 );   /* ios_kr_name's values */
+
+static int ios_host_probe = IOS_PROBE_NOT_RUN;   /* set once at boot (virtual_init) */
+
+static int host_scan( void *ctx, uint64_t min_free, struct ios_vm_scan *scan )
+{
+    return ios_vm_scan( (ULONG_PTR)address_space_start, (ULONG_PTR)user_space_limit, min_free,
+                        UINT64_MAX, exe_window_region, NULL, scan );
+}
+
+static int host_try( void *ctx, uint64_t addr, uint64_t size )
+{
+    const int *unix_prot = ctx;
+
+    if (anon_mmap_tryfixed( (void *)(ULONG_PTR)addr, size, *unix_prot, 0 ) != MAP_FAILED) return IOS_TRY_OK;
+    return errno == EEXIST ? IOS_TRY_TAKEN : IOS_TRY_REFUSED;   /* EEXIST: KERN_NO_SPACE */
+}
+
+/* map_view (virtual_mutex held): the memory, or NULL for the usual path */
+static void *ios_vm_host_range_alloc( size_t host_size, int unix_prot, size_t align_mask )
+{
+    uint64_t addr;
+    unsigned int tries;
+
+    if (ios_vm_place( host_size, align_mask, ios_vm_host_floor( ios_host_probe, (ULONG_PTR)address_space_start ),
+                      (ULONG_PTR)user_space_limit, host_scan, host_try, &unix_prot, &addr, &tries ))
+        return NULL;
+    return (void *)(ULONG_PTR)addr;
+}
+
+/* a mapped run's user tag and share mode (VM_REGION_EXTENDED_INFO), for the boot line */
+static void host_run_tag( struct ios_vm_range *run )
+{
+    vm_address_t addr = run->start;
+    vm_size_t size = 0;
+    vm_region_extended_info_data_t info;
+    mach_msg_type_number_t count = VM_REGION_EXTENDED_INFO_COUNT;
+    mach_port_t object = MACH_PORT_NULL;
+
+    memset( &info, 0, sizeof(info) );
+    if (!vm_region_64( mach_task_self(), &addr, &size, VM_REGION_EXTENDED_INFO, (vm_region_info_t)&info,
+                       &count, &object ) && addr == run->start)
+    {
+        run->tag = (int)info.user_tag;
+        run->share = (int)info.share_mode;
+    }
+}
+
+/* virtual_init, once per app run (after the exe and guest windows): the host map, then the probe */
+static void ios_vm_host_map_boot(void)
+{
+    struct ios_vm_scan scan;
+    char map[720], probe[120];
+    uint64_t addr = 0;
+    int kr = 0;
+    unsigned int i;
+
+    if (ios_vm_scan( (ULONG_PTR)address_space_start, (ULONG_PTR)user_space_limit, IOS_BIG_RESERVE_SIZE,
+                     IOS_BIG_RESERVE_SIZE, exe_window_region, NULL, &scan ))
+        ios_host_probe = IOS_PROBE_NO_MAP;
+    else if (ios_vm_pick_range( scan.free, scan.free_count, IOS_VM_PROBE_SIZE, granularity_mask,
+                                (ULONG_PTR)address_space_start, IOS_VM_BAND_START, 0, &addr ) < 0)
+        ios_host_probe = IOS_PROBE_NO_RANGE;
+    else
+    {
+        vm_address_t at = (vm_address_t)addr;
+
+        /* never executable, not even as the maximum protection (spec 00 A1); given back at once */
+        kr = vm_map( mach_task_self(), &at, IOS_VM_PROBE_SIZE, 0, VM_FLAGS_FIXED, MEMORY_OBJECT_NULL, 0,
+                     FALSE, VM_PROT_NONE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_COPY );
+        if (!kr) vm_deallocate( mach_task_self(), at, IOS_VM_PROBE_SIZE );
+        ios_host_probe = kr ? IOS_PROBE_REFUSED : IOS_PROBE_OK;
+    }
+    for (i = 0; i < scan.used_count && ios_host_probe != IOS_PROBE_NO_MAP; i++) host_run_tag( &scan.used[i] );
+    if (ios_host_probe == IOS_PROBE_NO_MAP) snprintf( map, sizeof(map), "no walk (%u queries)", scan.queries );
+    else ios_format_host_map( map, sizeof(map), &scan, 6, 6 );
+    ios_format_probe( probe, sizeof(probe), ios_host_probe, addr, kr );
+    ios_log( "[vm] host map: %s; %s\n", map, probe );
+}
+
+/* after a failed request of 1 GB or more: the 4 largest free host ranges now */
+static void ios_vm_log_free_now(void)
+{
+    struct ios_vm_scan scan;
+    char line[400];
+
+    if (host_scan( NULL, host_page_size, &scan )) ios_log( "[vm] free host ranges now: no walk\n" );
+    else ios_log( "[vm] free host ranges now: %s\n", ios_format_host_map( line, sizeof(line), &scan, 4, 0 ));
 }
 
 /* VM_FLAGS_FIXED without VM_FLAGS_OVERWRITE: a range anything holds (the app, dyld) is refused,

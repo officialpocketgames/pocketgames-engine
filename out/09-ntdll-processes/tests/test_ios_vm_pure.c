@@ -64,17 +64,357 @@ static void test_big_reserve(void)
     CHECK( !ios_big_reserve_due( 0x1000, 0x80000000 ) );   /* a commit alone */
 
     /* the line, failure and success */
-    ios_big_reserve_line( line, sizeof(line), 0xec000000, 0x40000000000ull, 0x42000, 0xc000000d, 0 );
-    CHECK( !strcmp( line, "[vm] reserve 0xec000000 at 0x40000000000 (type 0x42000): 0xc000000d -> 0" ) );
-    ios_big_reserve_line( line, sizeof(line), 0x40000000, 0, 0x2000, 0, 0x2a0000000ull );
-    CHECK( !strcmp( line, "[vm] reserve 0x40000000 at any (type 0x2000): 0 -> 0x2a0000000" ) );
-    ios_big_reserve_line( line, sizeof(line), 0x40000000, 0x200000000ull, 0x2000, 0xc0000018, 0x200000000ull );
-    CHECK( !strcmp( line, "[vm] reserve 0x40000000 at 0x200000000 (type 0x2000): 0xc0000018 -> 0" ) );
+    ios_big_reserve_line( line, sizeof(line), 0xec000000, 0x40000000000ull, 0x42000, 0xc000000d, 0, 3,
+                          IOS_PLACED_OTHER );
+    CHECK_STR( line, "[vm] reserve 0xec000000 at 0x40000000000 (type 0x42000): 0xc000000d -> 0 (process 3)" );
+    ios_big_reserve_line( line, sizeof(line), 0x40000000, 0, 0x2000, 0, 0x2a0000000ull, 17, IOS_PLACED_IOS );
+    CHECK_STR( line, "[vm] reserve 0x40000000 at any (type 0x2000): 0 -> 0x2a0000000 (process 17, iOS placed)" );
+    ios_big_reserve_line( line, sizeof(line), 0x40000000, 0x200000000ull, 0x2000, 0xc0000018, 0x200000000ull, 4,
+                          IOS_PLACED_HOST );
+    CHECK_STR( line, "[vm] reserve 0x40000000 at 0x200000000 (type 0x2000): 0xc0000018 -> 0 (process 4)" );
+    /* item 15: where a success went */
+    ios_big_reserve_line( line, sizeof(line), 0x100000000ull, 0, 0x2000, 0, 0x6f00000000ull, 17, IOS_PLACED_HOST );
+    CHECK_STR( line, "[vm] reserve 0x100000000 at any (type 0x2000): 0 -> 0x6f00000000 (process 17, host range)" );
+    ios_big_reserve_line( line, sizeof(line), 0x40000000, 0x300000000ull, 0x2000, 0, 0x300000000ull, 2,
+                          IOS_PLACED_OTHER );
+    CHECK_STR( line, "[vm] reserve 0x40000000 at 0x300000000 (type 0x2000): 0 -> 0x300000000 (process 2)" );
 
     /* at most 32 lines per process */
     for (i = 0; i < 40; i++) taken += ios_line_budget_take( &count, IOS_BIG_RESERVE_LINES );
     CHECK( taken == 32 && count == 32 );
     CHECK( !ios_line_budget_take( &count, IOS_BIG_RESERVE_LINES ) );
+}
+
+/* ---------- spec 09 round 6 item 15: the largest free host range ---------- */
+
+#define LO   0x100010000ull     /* address_space_start */
+#define HI   0x8000000000ull    /* the device's user limit */
+#define GB1  0x40000000ull
+
+struct hm_region { uint64_t start, end; int prot; };
+struct hm_map
+{
+    struct hm_region r[96];
+    unsigned int       count;
+    int                backwards;   /* answer every query with the first region */
+};
+
+static void hm_add( struct hm_map *m, uint64_t start, uint64_t end, int prot )
+{
+    unsigned int i = m->count++;
+
+    while (i > 0 && m->r[i - 1].start > start)
+    {
+        m->r[i] = m->r[i - 1];
+        i--;
+    }
+    m->r[i].start = start;
+    m->r[i].end = end;
+    m->r[i].prot = prot;
+}
+
+/* vm_region_64's rule: the region holding *addr, or the next one above it */
+static int hm_region( void *ctx, uint64_t *addr, uint64_t *size, int *prot )
+{
+    struct hm_map *m = ctx;
+    unsigned int i;
+
+    for (i = 0; i < m->count; i++)
+        if (m->backwards || m->r[i].end > *addr)
+        {
+            *addr = m->r[i].start;
+            *size = m->r[i].end - m->r[i].start;
+            *prot = m->r[i].prot;
+            return 0;
+        }
+    return 1;   /* KERN_INVALID_ADDRESS: nothing above */
+}
+
+/* the layout test build 111 suggests: the app's image and the exe window low, a system band in
+ * two regions, then nothing iOS placed until a 1.4 GB reservation at 0x7000000000, the session's
+ * mappings above it and thread blocks at the top */
+static void hm_device( struct hm_map *m )
+{
+    memset( m, 0, sizeof(*m) );
+    hm_add( m, 0x100000000ull, 0x120000000ull, 5 );
+    hm_add( m, 0x140000000ull, 0x160000000ull, 0 );
+    hm_add( m, 0x180000000ull, 0x200000000ull, 1 );
+    hm_add( m, 0x200000000ull, 0x300000000ull, 1 );
+    hm_add( m, 0x7000000000ull, 0x7058000000ull, 0 );
+    hm_add( m, 0x7100000000ull, 0x7110000000ull, 3 );
+    hm_add( m, 0x7ff0000000ull, 0x8000000000ull, 3 );
+}
+
+static const struct ios_vm_range *find_range( const struct ios_vm_range *r, unsigned int n, uint64_t start )
+{
+    unsigned int i;
+
+    for (i = 0; i < n; i++) if (r[i].start == start) return &r[i];
+    return NULL;
+}
+
+static void test_host_scan(void)
+{
+    struct ios_vm_scan scan;
+    struct hm_map m;
+    const struct ios_vm_range *r;
+    uint64_t smallest = ~0ull, largest = 0, cursor;
+    unsigned int i;
+
+    /* free ranges of 1 GB or more, mapped runs of 1 GB or more (adjacent regions together) */
+    hm_device( &m );
+    CHECK( !ios_vm_scan( LO, HI, GB1, GB1, hm_region, &m, &scan ) );
+    CHECK( scan.free_count == 3 );
+    CHECK( (r = find_range( scan.free, scan.free_count, 0x300000000ull )) && r->end == 0x7000000000ull );
+    CHECK( (r = find_range( scan.free, scan.free_count, 0x7058000000ull )) && r->end == 0x7100000000ull );
+    CHECK( (r = find_range( scan.free, scan.free_count, 0x7110000000ull )) && r->end == 0x7ff0000000ull );
+    CHECK( scan.free_total == 0x7cc8000000ull );   /* every hole, the two 512 MB ones too */
+    CHECK( scan.used_count == 2 );
+    CHECK( (r = find_range( scan.used, scan.used_count, 0x180000000ull )) && r->end == 0x300000000ull &&
+           r->regions == 2 && r->prot == 1 && r->tag == -1 && r->share == -1 );
+    CHECK( (r = find_range( scan.used, scan.used_count, 0x7000000000ull )) && r->end == 0x7058000000ull &&
+           r->regions == 1 && r->prot == 0 );
+
+    /* the walk starts inside the first region (lo is cut to it) and ends at hi */
+    CHECK( !ios_vm_scan( 0x110000000ull, 0x7080000000ull, 0x10000, 0, hm_region, &m, &scan ) );
+    CHECK( (r = find_range( scan.used, scan.used_count, 0x110000000ull )) && r->end == 0x120000000ull );
+    CHECK( (r = find_range( scan.used, scan.used_count, 0x7000000000ull )) && r->end == 0x7058000000ull );
+    CHECK( (r = find_range( scan.free, scan.free_count, 0x7058000000ull )) && r->end == 0x7080000000ull );
+    CHECK( !find_range( scan.used, scan.used_count, 0x7100000000ull ) );
+
+    /* none recorded with UINT64_MAX */
+    CHECK( !ios_vm_scan( LO, HI, GB1, UINT64_MAX, hm_region, &m, &scan ) );
+    CHECK( scan.used_count == 0 && scan.free_count == 3 );
+
+    /* an empty map: one free range, lo to hi */
+    memset( &m, 0, sizeof(m) );
+    CHECK( !ios_vm_scan( LO, HI, GB1, GB1, hm_region, &m, &scan ) );
+    CHECK( scan.free_count == 1 && scan.free[0].start == LO && scan.free[0].end == HI && scan.used_count == 0 );
+    CHECK( scan.free_total == HI - LO );
+
+    /* a region answer that doesn't move forward stops the walk */
+    hm_device( &m );
+    m.backwards = 1;
+    CHECK( ios_vm_scan( LO, HI, GB1, GB1, hm_region, &m, &scan ) == -1 );
+
+    /* more holes than slots: the largest IOS_VM_SCAN_MAX stay */
+    memset( &m, 0, sizeof(m) );
+    for (i = 0, cursor = LO; i < 40; i++)
+    {
+        cursor += (uint64_t)(i + 1) << 20;   /* a hole of i + 1 MB */
+        hm_add( &m, cursor, cursor + 0x10000, 3 );
+        cursor += 0x10000;
+    }
+    CHECK( !ios_vm_scan( LO, HI, 0x10000, UINT64_MAX, hm_region, &m, &scan ) );
+    CHECK( scan.free_count == IOS_VM_SCAN_MAX );
+    for (i = 0; i < scan.free_count; i++)
+    {
+        uint64_t size = scan.free[i].end - scan.free[i].start;
+        if (size < smallest) smallest = size;
+        if (size > largest) largest = size;
+    }
+    CHECK( smallest == 10ull << 20 );   /* holes of 1-9 MB out */
+    CHECK( largest == HI - cursor );
+}
+
+static void test_host_pick(void)
+{
+    struct ios_vm_range r[3];
+    struct ios_vm_scan scan;
+    struct hm_map m;
+    uint64_t addr = 0;
+    int i436;
+
+    hm_device( &m );
+    CHECK( !ios_vm_scan( LO, HI, GB1, UINT64_MAX, hm_region, &m, &scan ) );
+
+    /* the largest range that holds it, at its top */
+    i436 = ios_vm_pick_range( scan.free, scan.free_count, 0x1000000000ull, 0xffff, LO, HI, 0, &addr );
+    CHECK( i436 >= 0 && scan.free[i436].start == 0x300000000ull && addr == 0x6000000000ull );
+
+    /* the boot probe: the largest range below the band, 1 GB at its top */
+    CHECK( ios_vm_pick_range( scan.free, scan.free_count, GB1, 0xffff, LO, IOS_VM_BAND_START, 0, &addr ) == i436 );
+    CHECK( addr == 0x6fc0000000ull );
+
+    /* ranges below the band unusable (a refused probe): the band's largest, at its top */
+    CHECK( ios_vm_pick_range( scan.free, scan.free_count, 0x100000000ull, 0xffff, IOS_VM_BAND_START, HI, 0,
+                              &addr ) >= 0 );
+    CHECK( addr == 0x7ef0000000ull );
+    CHECK( ios_vm_pick_range( scan.free, scan.free_count, 0x1000000000ull, 0xffff, IOS_VM_BAND_START, HI, 0,
+                              &addr ) == -1 );   /* 64 GB: more than the band's 59.5 GB */
+
+    /* a skipped (refused) range: the next largest */
+    CHECK( ios_vm_pick_range( scan.free, scan.free_count, 0x100000000ull, 0xffff, LO, HI, 1ull << i436, &addr ) >= 0 );
+    CHECK( addr == 0x7ef0000000ull );
+
+    /* too large anywhere; size 0 */
+    CHECK( ios_vm_pick_range( scan.free, scan.free_count, 0x7000000000ull, 0xffff, LO, HI, 0, &addr ) == -1 );
+    CHECK( ios_vm_pick_range( scan.free, scan.free_count, 0, 0xffff, LO, HI, 0, &addr ) == -1 );
+
+    /* alignment: the highest aligned address, never below the range's start */
+    memset( r, 0, sizeof(r) );
+    r[0].start = 0x10000000ull; r[0].end = 0x10123000ull;
+    CHECK( ios_vm_pick_range( r, 1, 0x100000, 0xffff, 0, HI, 0, &addr ) == 0 && addr == 0x10020000ull );
+    r[0].start = 0x10008000ull; r[0].end = 0x10109000ull;   /* 0x10009000 aligns down to below 0x10008000 */
+    CHECK( ios_vm_pick_range( r, 1, 0x100000, 0xffff, 0, HI, 0, &addr ) == -1 );
+    CHECK( ios_vm_pick_range( r, 1, 0x100000, 0x3fff, 0, HI, 0, &addr ) == 0 && addr == 0x10008000ull );
+
+    /* ties: the lower */
+    r[0].start = 0x900000000ull; r[0].end = 0xa00000000ull;
+    r[1].start = 0x500000000ull; r[1].end = 0x600000000ull;
+    r[2].start = 0x700000000ull; r[2].end = 0x780000000ull;
+    CHECK( ios_vm_pick_range( r, 3, GB1, 0xffff, 0, HI, 0, &addr ) == 1 && addr == 0x5c0000000ull );
+}
+
+/* item 15's loop over a fake map: try_map refuses below refuse_below (shown free, never mapped);
+ * the first `steal` tries find 64 KB at the top of their range mapped meanwhile */
+struct hm_place
+{
+    struct hm_map map;
+    uint64_t        refuse_below;
+    int             steal;
+    unsigned int    scans;
+};
+
+static int place_scan( void *ctx, uint64_t min_free, struct ios_vm_scan *scan )
+{
+    struct hm_place *p = ctx;
+
+    p->scans++;
+    return ios_vm_scan( LO, HI, min_free, UINT64_MAX, hm_region, &p->map, scan );
+}
+
+static int place_try( void *ctx, uint64_t addr, uint64_t size )
+{
+    struct hm_place *p = ctx;
+
+    if (addr < p->refuse_below) return IOS_TRY_REFUSED;
+    if (p->steal)
+    {
+        p->steal--;
+        hm_add( &p->map, addr + size - 0x10000, addr + size, 3 );
+        return IOS_TRY_TAKEN;
+    }
+    hm_add( &p->map, addr, addr + size, 0 );
+    return IOS_TRY_OK;
+}
+
+static void test_host_place(void)
+{
+    struct hm_place p;
+    uint64_t addr = 0;
+    unsigned int tries;
+
+    /* 64 GB, then 32 GB: the top of the largest range, each below the one before */
+    memset( &p, 0, sizeof(p) );
+    hm_device( &p.map );
+    CHECK( !ios_vm_place( 0x1000000000ull, 0xffff, LO, HI, place_scan, place_try, &p, &addr, &tries ) );
+    CHECK( addr == 0x6000000000ull && tries == 1 && p.scans == 1 );
+    CHECK( !ios_vm_place( 0x800000000ull, 0xffff, LO, HI, place_scan, place_try, &p, &addr, &tries ) );
+    CHECK( addr == 0x5800000000ull && tries == 1 );
+
+    /* refused (iOS shows the range free but won't map it): the next range, same walk */
+    memset( &p, 0, sizeof(p) );
+    hm_device( &p.map );
+    p.refuse_below = IOS_VM_BAND_START;
+    p.scans = 0;
+    CHECK( !ios_vm_place( 0x100000000ull, 0xffff, LO, HI, place_scan, place_try, &p, &addr, &tries ) );
+    CHECK( addr == 0x7ef0000000ull && tries == 2 && p.scans == 1 );
+
+    /* taken meanwhile: walk again, and take what is left */
+    memset( &p, 0, sizeof(p) );
+    hm_device( &p.map );
+    p.steal = 1;
+    CHECK( !ios_vm_place( 0x100000000ull, 0xffff, LO, HI, place_scan, place_try, &p, &addr, &tries ) );
+    CHECK( addr == 0x6effff0000ull && tries == 2 && p.scans == 2 );
+
+    /* taken every time: at most IOS_HOST_RANGE_REWALKS walks again, then the usual path */
+    memset( &p, 0, sizeof(p) );
+    hm_device( &p.map );
+    p.steal = 100;
+    CHECK( ios_vm_place( 0x100000000ull, 0xffff, LO, HI, place_scan, place_try, &p, &addr, &tries ) == -1 );
+    CHECK( p.scans == 1 + IOS_HOST_RANGE_REWALKS && tries == 1 + IOS_HOST_RANGE_REWALKS );
+
+    /* nothing fits: no try, the usual path */
+    memset( &p, 0, sizeof(p) );
+    hm_device( &p.map );
+    CHECK( ios_vm_place( 0x9000000000ull, 0xffff, LO, HI, place_scan, place_try, &p, &addr, &tries ) == -1 );
+    CHECK( tries == 0 && p.scans == 1 );
+
+    /* below the band unusable (a refused probe): 64 GB doesn't fit in the band */
+    CHECK( ios_vm_place( 0x1000000000ull, 0xffff, ios_vm_host_floor( IOS_PROBE_REFUSED, LO ), HI,
+                         place_scan, place_try, &p, &addr, &tries ) == -1 );
+
+    /* which requests, and the floor after each probe outcome */
+    CHECK( ios_vm_host_range_wanted( 0, IOS_HOST_RANGE_MIN ) );
+    CHECK( ios_vm_host_range_wanted( 0, 0x800000000ull ) );
+    CHECK( !ios_vm_host_range_wanted( 0, IOS_HOST_RANGE_MIN - 0x10000 ) );
+    CHECK( !ios_vm_host_range_wanted( 1, 0x100000000ull ) );   /* a 32-bit process */
+    CHECK( ios_vm_host_floor( IOS_PROBE_OK, LO ) == LO );
+    CHECK( ios_vm_host_floor( IOS_PROBE_REFUSED, LO ) == IOS_VM_BAND_START );
+    CHECK( ios_vm_host_floor( IOS_PROBE_NO_RANGE, LO ) == IOS_VM_BAND_START );
+    CHECK( ios_vm_host_floor( IOS_PROBE_NO_MAP, LO ) == IOS_VM_BAND_START );
+    CHECK( ios_vm_host_floor( IOS_PROBE_NOT_RUN, LO ) == IOS_VM_BAND_START );
+    CHECK( ios_vm_host_floor( IOS_PROBE_REFUSED, 0x7100000000ull ) == 0x7100000000ull );
+}
+
+static void test_host_format(void)
+{
+    struct ios_vm_scan scan;
+    struct hm_map m;
+    struct ios_vm_range *r;
+    char line[1000], small[40];
+
+    hm_device( &m );
+    CHECK( !ios_vm_scan( LO, HI, GB1, GB1, hm_region, &m, &scan ) );
+    r = (struct ios_vm_range *)find_range( scan.used, scan.used_count, 0x180000000ull );
+    CHECK( r != NULL );
+    if (r)
+    {
+        r->tag = 32;
+        r->share = 2;
+    }
+    ios_format_host_map( line, sizeof(line), &scan, 6, 6 );
+    CHECK_STR( line, "free 0x300000000-0x7000000000 (436.0 GB), 0x7110000000-0x7ff0000000 (59.5 GB), "
+               "0x7058000000-0x7100000000 (2.6 GB); mapped 0x180000000-0x300000000 prot 1 tag 32 sm 2 "
+               "(6.0 GB, 2 regions), 0x7000000000-0x7058000000 prot 0 tag ? (1.4 GB, 1 region); "
+               "499.1 GB free in all" );
+
+    /* the failure line's part: the 4 largest free ranges, ties the lower first */
+    CHECK( !ios_vm_scan( LO, HI, 0x10000, UINT64_MAX, hm_region, &m, &scan ) );
+    ios_format_host_map( line, sizeof(line), &scan, 4, 0 );
+    CHECK_STR( line, "free 0x300000000-0x7000000000 (436.0 GB), 0x7110000000-0x7ff0000000 (59.5 GB), "
+               "0x7058000000-0x7100000000 (2.6 GB), 0x120000000-0x140000000 (0.5 GB); 499.1 GB free in all" );
+
+    /* nothing free */
+    memset( &m, 0, sizeof(m) );
+    hm_add( &m, 0x100000000ull, HI, 3 );
+    CHECK( !ios_vm_scan( LO, HI, GB1, UINT64_MAX, hm_region, &m, &scan ) );
+    ios_format_host_map( line, sizeof(line), &scan, 4, 4 );
+    CHECK_STR( line, "free none; mapped none; 0.0 GB free in all" );
+
+    /* a short buffer: cut, still a string */
+    hm_device( &m );
+    CHECK( !ios_vm_scan( LO, HI, GB1, GB1, hm_region, &m, &scan ) );
+    memset( small, 'x', sizeof(small) );
+    ios_format_host_map( small, sizeof(small), &scan, 6, 6 );
+    CHECK( strlen( small ) == sizeof(small) - 1 && !strncmp( small, "free 0x300000000-", 17 ) );
+
+    /* the probe */
+    ios_format_probe( line, sizeof(line), IOS_PROBE_OK, 0x6fc0000000ull, 0 );
+    CHECK_STR( line, "probe below 0x7000000000: 0x6fc0000000 1 GB -> KERN_SUCCESS (released)" );
+    ios_format_probe( line, sizeof(line), IOS_PROBE_REFUSED, 0x6fc0000000ull, 1 );
+    CHECK_STR( line, "probe below 0x7000000000: 0x6fc0000000 1 GB -> KERN_INVALID_ADDRESS; ranges below unused" );
+    ios_format_probe( line, sizeof(line), IOS_PROBE_REFUSED, 0x6fc0000000ull, 3 );
+    CHECK_STR( line, "probe below 0x7000000000: 0x6fc0000000 1 GB -> KERN_NO_SPACE; ranges below unused" );
+    ios_format_probe( line, sizeof(line), IOS_PROBE_REFUSED, 0x6fc0000000ull, 17 );
+    CHECK_STR( line, "probe below 0x7000000000: 0x6fc0000000 1 GB -> kr 17; ranges below unused" );
+    ios_format_probe( line, sizeof(line), IOS_PROBE_NO_RANGE, 0, 0 );
+    CHECK_STR( line, "probe below 0x7000000000: no free 1 GB range; ranges below unused" );
+    ios_format_probe( line, sizeof(line), IOS_PROBE_NO_MAP, 0, 0 );
+    CHECK_STR( line, "probe below 0x7000000000: no host map; ranges below unused" );
+    CHECK( !strcmp( ios_kr_name( 0 ), "KERN_SUCCESS" ) && !strcmp( ios_kr_name( 5 ), "KERN_FAILURE" ) );
+    CHECK( !strcmp( ios_kr_name( 8 ), "KERN_NO_ACCESS" ) && ios_kr_name( 7 ) == NULL );
 }
 
 /* ---------- spec 09 round 6 item 8: physical memory ---------- */
@@ -1492,6 +1832,10 @@ int main(void)
     test_shared_section();
     test_user_limit();
     test_big_reserve();
+    test_host_scan();
+    test_host_pick();
+    test_host_place();
+    test_host_format();
     test_mem_figures();
     test_wow_stack_guard();
     test_laa();

@@ -23,7 +23,12 @@ typedef int         *vm_region_info_t, *task_info_t;
 
 #define KERN_SUCCESS          0
 #define KERN_INVALID_ADDRESS  1
+#define KERN_PROTECTION_FAILURE 2
 #define KERN_NO_SPACE         3
+#define KERN_INVALID_ARGUMENT 4
+#define KERN_FAILURE          5
+#define KERN_RESOURCE_SHORTAGE 6
+#define KERN_NO_ACCESS        8
 #define MACH_PORT_NULL        0
 #define MEMORY_OBJECT_NULL    0
 #define VM_FLAGS_FIXED        0
@@ -47,6 +52,18 @@ typedef struct
     unsigned short user_wired_count;
 } vm_region_basic_info_data_64_t;
 #define VM_REGION_BASIC_INFO_COUNT_64 ((mach_msg_type_number_t)(sizeof(vm_region_basic_info_data_64_t) / sizeof(int)))
+
+#define VM_REGION_EXTENDED_INFO 13
+typedef struct
+{
+    vm_prot_t      protection;
+    unsigned int   user_tag, pages_resident, pages_shared_now_private, pages_swapped_out, pages_dirtied,
+                   ref_count;
+    unsigned short shadow_depth;
+    unsigned char  external_pager, share_mode;
+    unsigned int   pages_reusable;
+} vm_region_extended_info_data_t;
+#define VM_REGION_EXTENDED_INFO_COUNT ((mach_msg_type_number_t)(sizeof(vm_region_extended_info_data_t) / sizeof(natural_t)))
 
 typedef struct
 {

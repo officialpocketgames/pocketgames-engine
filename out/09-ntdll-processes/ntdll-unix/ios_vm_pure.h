@@ -31,14 +31,95 @@ uint64_t ios_vm_reported_highest( uint64_t user_limit );
 
 /* ios_big_reserve_due: a reservation (MEM_RESERVE, placeholder or not) of 1 GB or more.
  * ios_big_reserve_line: "[vm] reserve <size> at <asked base|any> (type <hex>): <status> ->
- * <address>" (address 0 after a failure); returns buf. ios_line_budget_take: 1 while *count is
- * below max (and counts it), else 0. */
+ * <address> (process <n>[, host range|, iOS placed])" (address 0 after a failure; the placement,
+ * item 15, only after a success that took it); returns buf. ios_line_budget_take: 1 while
+ * *count is below max (and counts it), else 0. */
 #define IOS_BIG_RESERVE_SIZE  0x40000000ull
 #define IOS_BIG_RESERVE_LINES 32
+enum ios_vm_placed
+{
+    IOS_PLACED_OTHER,   /* a base, limits, a reserved area: not item 15's choice */
+    IOS_PLACED_HOST,    /* item 15: the largest free host range */
+    IOS_PLACED_IOS      /* mmap with no address: iOS chose */
+};
 int ios_big_reserve_due( uint32_t type, uint64_t size );
 char *ios_big_reserve_line( char *buf, size_t len, uint64_t size, uint64_t asked, uint32_t type,
-                            uint32_t status, uint64_t result );
+                            uint32_t status, uint64_t result, unsigned int process, int placed );
 int ios_line_budget_take( unsigned int *count, unsigned int max );
+
+/* ---------- spec 09 round 6 item 15: large allocations in the largest free host range ----------
+ *
+ * ios_vm_scan walks the host map from lo to hi through region(), which gives the region holding
+ * *addr or the next one above it (vm_region_64's rule; nonzero: none above). It keeps the largest
+ * IOS_VM_SCAN_MAX free ranges of min_free bytes or more, the largest IOS_VM_SCAN_MAX mapped runs
+ * (adjacent regions together) of min_used bytes or more (UINT64_MAX: none), and counts every free
+ * byte. Returns 0, or -1 when region() went backwards (the walk stops there). */
+#define IOS_VM_SCAN_MAX        32
+#define IOS_HOST_RANGE_MIN     0x10000000ull     /* 256 MB: smaller requests stay with iOS */
+#define IOS_HOST_RANGE_REWALKS 3                 /* walks again after a range was taken meanwhile */
+#define IOS_VM_BAND_START      0x7000000000ull   /* test build 111: iOS put every large mapping above */
+#define IOS_VM_PROBE_SIZE      0x40000000ull     /* the boot probe: 1 GB */
+struct ios_vm_range
+{
+    uint64_t     start, end;
+    int          prot;      /* mapped runs: the first region's protection */
+    int          tag;       /* mapped runs: its user tag, -1 unknown (the caller fills it in) */
+    int          share;     /* mapped runs: its share mode, -1 unknown (likewise) */
+    unsigned int regions;   /* mapped runs: how many regions */
+};
+struct ios_vm_scan
+{
+    struct ios_vm_range free[IOS_VM_SCAN_MAX];
+    struct ios_vm_range used[IOS_VM_SCAN_MAX];
+    unsigned int        free_count, used_count;
+    uint64_t            free_total;
+    unsigned int        queries;
+};
+typedef int (*ios_vm_region_fn)( void *ctx, uint64_t *addr, uint64_t *size, int *prot );
+int ios_vm_scan( uint64_t lo, uint64_t hi, uint64_t min_free, uint64_t min_used,
+                 ios_vm_region_fn region, void *ctx, struct ios_vm_scan *scan );
+
+/* ios_vm_pick_range: among ranges[0..count) (an index whose bit is set in skip left out), each
+ * cut to [floor, ceiling), the largest that holds size bytes at an address aligned to
+ * align_mask + 1 (ties: the lower), and in it the highest such address (*addr). Returns its
+ * index, or -1. */
+int ios_vm_pick_range( const struct ios_vm_range *ranges, unsigned int count, uint64_t size,
+                       uint64_t align_mask, uint64_t floor, uint64_t ceiling, uint64_t skip,
+                       uint64_t *addr );
+
+/* ios_vm_place: one request's placement. scan() walks the host map (free ranges of min_free bytes
+ * or more); try_map() maps at addr without replacing anything: IOS_TRY_OK, IOS_TRY_TAKEN (held
+ * now: walk again, at most IOS_HOST_RANGE_REWALKS times) or IOS_TRY_REFUSED (the next range).
+ * Returns 0 with *addr, or -1 (nothing fits: the caller's usual path). *tries counts try_map. */
+enum { IOS_TRY_OK, IOS_TRY_TAKEN, IOS_TRY_REFUSED };
+typedef int (*ios_vm_scan_fn)( void *ctx, uint64_t min_free, struct ios_vm_scan *scan );
+typedef int (*ios_vm_try_fn)( void *ctx, uint64_t addr, uint64_t size );
+int ios_vm_place( uint64_t size, uint64_t align_mask, uint64_t floor, uint64_t ceiling,
+                  ios_vm_scan_fn scan, ios_vm_try_fn try_map, void *ctx, uint64_t *addr,
+                  unsigned int *tries );
+
+/* ios_vm_host_range_wanted: whether a request that iOS would place (no base, no limits, not top
+ * down) goes to a host range instead: a 64-bit process's (wow 0) of IOS_HOST_RANGE_MIN or more. */
+int ios_vm_host_range_wanted( int wow, uint64_t size );
+
+/* the boot probe's outcome; ios_vm_host_floor: the lowest address host ranges are taken from
+ * after it: space_start after a successful probe, else IOS_VM_BAND_START (never below
+ * space_start) */
+enum ios_vm_probe { IOS_PROBE_NOT_RUN, IOS_PROBE_OK, IOS_PROBE_REFUSED, IOS_PROBE_NO_RANGE, IOS_PROBE_NO_MAP };
+uint64_t ios_vm_host_floor( int probe, uint64_t space_start );
+
+/* ios_kr_name: the name of a kern_return_t value of <mach/kern_return.h>, NULL for others */
+const char *ios_kr_name( int kr );
+
+/* ios_format_host_map: "free <start>-<end> (<GB>), ...; mapped <start>-<end> prot <p> tag <t>
+ * sm <s> (<GB>, <n> regions), ...; <GB> free in all", the max_free largest free ranges and the
+ * max_used largest mapped runs (0: that part left out), GB to a tenth; tag "?" when unknown, no
+ * "sm" when unknown. ios_format_probe: "probe below 0x7000000000: <addr> 1 GB -> KERN_SUCCESS
+ * (released)", or "-> <error>; ranges below unused", or "no free 1 GB range; ranges below
+ * unused", or "no host map; ranges below unused". Both return buf. */
+char *ios_format_host_map( char *buf, size_t len, const struct ios_vm_scan *scan,
+                           unsigned int max_free, unsigned int max_used );
+char *ios_format_probe( char *buf, size_t len, int probe, uint64_t addr, int kr );
 
 /* Spec 09 round 6 item 8: the physical-memory figures every report gives, in pages of page_size
  * (4 KB). memsize: hw.memsize (0: not known; then the app's share stands in for it); app_avail:

@@ -3,6 +3,7 @@
 //
 // Spec 10: pure parts of memory on iOS (see ios_vm_pure.h).
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,15 +38,328 @@ int ios_big_reserve_due( uint32_t type, uint64_t size )
 }
 
 char *ios_big_reserve_line( char *buf, size_t len, uint64_t size, uint64_t asked, uint32_t type,
-                            uint32_t status, uint64_t result )
+                            uint32_t status, uint64_t result, unsigned int process, int placed )
 {
+    const char *where = "";
     char at[24];
 
     if (!len) return buf;
     if (asked) snprintf( at, sizeof(at), "%#llx", (unsigned long long)asked );
     else snprintf( at, sizeof(at), "any" );
-    snprintf( buf, len, "[vm] reserve %#llx at %s (type %#x): %#x -> %#llx", (unsigned long long)size, at,
-              (unsigned int)type, (unsigned int)status, status ? 0ull : (unsigned long long)result );
+    if (!status && placed == IOS_PLACED_HOST) where = ", host range";
+    else if (!status && placed == IOS_PLACED_IOS) where = ", iOS placed";
+    snprintf( buf, len, "[vm] reserve %#llx at %s (type %#x): %#x -> %#llx (process %u%s)",
+              (unsigned long long)size, at, (unsigned int)type, (unsigned int)status,
+              status ? 0ull : (unsigned long long)result, process, where );
+    return buf;
+}
+
+/* ---------- spec 09 round 6 item 15 ---------- */
+
+static uint64_t range_size( const struct ios_vm_range *r )
+{
+    return r->end - r->start;
+}
+
+/* list keeps the IOS_VM_SCAN_MAX largest ranges: a new one replaces the smallest when full */
+static void keep_largest( struct ios_vm_range *list, unsigned int *count, const struct ios_vm_range *r )
+{
+    unsigned int i, smallest = 0;
+
+    if (*count < IOS_VM_SCAN_MAX)
+    {
+        list[(*count)++] = *r;
+        return;
+    }
+    for (i = 1; i < *count; i++)
+        if (range_size( &list[i] ) < range_size( &list[smallest] )) smallest = i;
+    if (range_size( r ) > range_size( &list[smallest] )) list[smallest] = *r;
+}
+
+int ios_vm_scan( uint64_t lo, uint64_t hi, uint64_t min_free, uint64_t min_used,
+                 ios_vm_region_fn region, void *ctx, struct ios_vm_scan *scan )
+{
+    struct ios_vm_range run;
+    uint64_t cursor = lo;
+    int have_run = 0, ret = 0;
+
+    memset( scan, 0, sizeof(*scan) );
+    memset( &run, 0, sizeof(run) );
+    while (cursor < hi)
+    {
+        uint64_t addr = cursor, size = 0, start, end;
+        int prot = 0;
+
+        scan->queries++;
+        if (region( ctx, &addr, &size, &prot ) || !size || addr >= hi)
+        {
+            addr = hi;   /* nothing mapped from cursor up to hi */
+            size = 0;
+        }
+        else if (addr + size < addr || addr + size <= cursor)
+        {
+            ret = -1;    /* a region below the cursor: no progress, stop */
+            break;
+        }
+        start = addr < cursor ? cursor : addr;
+        if (start > cursor)
+        {
+            struct ios_vm_range hole;
+
+            memset( &hole, 0, sizeof(hole) );
+            hole.start = cursor;
+            hole.end = start;
+            hole.tag = hole.share = -1;
+            scan->free_total += start - cursor;
+            if (start - cursor >= min_free) keep_largest( scan->free, &scan->free_count, &hole );
+            if (have_run && range_size( &run ) >= min_used) keep_largest( scan->used, &scan->used_count, &run );
+            have_run = 0;
+        }
+        if (!size) break;
+        end = (addr + size > hi) ? hi : addr + size;
+        if (have_run && run.end == start)
+        {
+            run.end = end;
+            run.regions++;
+        }
+        else
+        {
+            if (have_run && range_size( &run ) >= min_used) keep_largest( scan->used, &scan->used_count, &run );
+            run.start = start;
+            run.end = end;
+            run.prot = prot;
+            run.tag = run.share = -1;
+            run.regions = 1;
+            have_run = 1;
+        }
+        cursor = end;
+    }
+    if (have_run && range_size( &run ) >= min_used) keep_largest( scan->used, &scan->used_count, &run );
+    return ret;
+}
+
+int ios_vm_pick_range( const struct ios_vm_range *ranges, unsigned int count, uint64_t size,
+                       uint64_t align_mask, uint64_t floor, uint64_t ceiling, uint64_t skip,
+                       uint64_t *addr )
+{
+    uint64_t best_len = 0, best_start = 0, best_addr = 0;
+    unsigned int i;
+    int best = -1;
+
+    if (!size) return -1;
+    for (i = 0; i < count; i++)
+    {
+        uint64_t start = ranges[i].start, end = ranges[i].end, a;
+
+        if (i < 64 && (skip >> i) & 1) continue;
+        if (start < floor) start = floor;
+        if (end > ceiling) end = ceiling;
+        if (end <= start || end - start < size) continue;
+        a = (end - size) & ~align_mask;
+        if (a < start) continue;
+        if (best < 0 || end - start > best_len || (end - start == best_len && start < best_start))
+        {
+            best = (int)i;
+            best_len = end - start;
+            best_start = start;
+            best_addr = a;
+        }
+    }
+    if (best >= 0) *addr = best_addr;
+    return best;
+}
+
+int ios_vm_place( uint64_t size, uint64_t align_mask, uint64_t floor, uint64_t ceiling,
+                  ios_vm_scan_fn scan, ios_vm_try_fn try_map, void *ctx, uint64_t *addr,
+                  unsigned int *tries )
+{
+    struct ios_vm_scan map;
+    unsigned int walks;
+
+    *tries = 0;
+    for (walks = 0; walks <= IOS_HOST_RANGE_REWALKS; walks++)
+    {
+        uint64_t skip = 0, a;
+        int i, taken = 0;
+
+        if (scan( ctx, size, &map )) return -1;
+        while (!taken && (i = ios_vm_pick_range( map.free, map.free_count, size, align_mask, floor,
+                                                 ceiling, skip, &a )) >= 0)
+        {
+            (*tries)++;
+            switch (try_map( ctx, a, size ))
+            {
+            case IOS_TRY_OK:
+                *addr = a;
+                return 0;
+            case IOS_TRY_TAKEN:
+                taken = 1;   /* the map changed: walk it again */
+                break;
+            default:
+                skip |= 1ull << i;
+                break;
+            }
+        }
+        if (!taken) return -1;
+    }
+    return -1;
+}
+
+int ios_vm_host_range_wanted( int wow, uint64_t size )
+{
+    return !wow && size >= IOS_HOST_RANGE_MIN;
+}
+
+uint64_t ios_vm_host_floor( int probe, uint64_t space_start )
+{
+    if (probe == IOS_PROBE_OK || space_start >= IOS_VM_BAND_START) return space_start;
+    return IOS_VM_BAND_START;
+}
+
+const char *ios_kr_name( int kr )
+{
+    /* the values of <mach/kern_return.h> (virtual.c checks them against the SDK's names) */
+    switch (kr)
+    {
+    case 0: return "KERN_SUCCESS";
+    case 1: return "KERN_INVALID_ADDRESS";
+    case 2: return "KERN_PROTECTION_FAILURE";
+    case 3: return "KERN_NO_SPACE";
+    case 4: return "KERN_INVALID_ARGUMENT";
+    case 5: return "KERN_FAILURE";
+    case 6: return "KERN_RESOURCE_SHORTAGE";
+    case 8: return "KERN_NO_ACCESS";
+    default: return NULL;
+    }
+}
+
+static void append( char *buf, size_t len, size_t *pos, const char *fmt, ... )
+    __attribute__((format(printf, 4, 5)));
+
+static void append( char *buf, size_t len, size_t *pos, const char *fmt, ... )
+{
+    va_list args;
+    int n;
+
+    if (*pos + 1 >= len) return;
+    va_start( args, fmt );
+    n = vsnprintf( buf + *pos, len - *pos, fmt, args );
+    va_end( args );
+    if (n < 0) return;
+    *pos = (*pos + (size_t)n >= len) ? len - 1 : *pos + (size_t)n;
+}
+
+/* bytes as GB to a tenth: "<whole>.<tenth>" */
+static void gb( uint64_t bytes, unsigned long long *whole, unsigned int *tenth )
+{
+    uint64_t tenths = (bytes / 0x100000 * 10 + 512) / 1024;   /* MB first: no overflow */
+
+    *whole = tenths / 10;
+    *tenth = (unsigned int)(tenths % 10);
+}
+
+/* indexes of ranges[0..count) by size, largest first (ties: the lower first) */
+static unsigned int by_size( const struct ios_vm_range *ranges, unsigned int count, unsigned int *idx )
+{
+    unsigned int i, j;
+
+    for (i = 0; i < count; i++)
+    {
+        unsigned int k = i;
+
+        for (j = i; j > 0; j--)
+        {
+            const struct ios_vm_range *a = &ranges[idx[j - 1]], *b = &ranges[k];
+
+            if (range_size( a ) > range_size( b ) ||
+                (range_size( a ) == range_size( b ) && a->start < b->start)) break;
+            idx[j] = idx[j - 1];
+        }
+        idx[j] = k;
+    }
+    return count;
+}
+
+char *ios_format_host_map( char *buf, size_t len, const struct ios_vm_scan *scan,
+                           unsigned int max_free, unsigned int max_used )
+{
+    unsigned int idx[IOS_VM_SCAN_MAX], i, n;
+    unsigned long long whole;
+    unsigned int tenth;
+    size_t pos = 0;
+
+    if (!len) return buf;
+    buf[0] = 0;
+    if (max_free)
+    {
+        n = by_size( scan->free, scan->free_count, idx );
+        if (n > max_free) n = max_free;
+        append( buf, len, &pos, "free" );
+        if (!n) append( buf, len, &pos, " none" );
+        for (i = 0; i < n; i++)
+        {
+            const struct ios_vm_range *r = &scan->free[idx[i]];
+
+            gb( range_size( r ), &whole, &tenth );
+            append( buf, len, &pos, "%s %#llx-%#llx (%llu.%u GB)", i ? "," : "",
+                    (unsigned long long)r->start, (unsigned long long)r->end, whole, tenth );
+        }
+        append( buf, len, &pos, "; " );
+    }
+    if (max_used)
+    {
+        n = by_size( scan->used, scan->used_count, idx );
+        if (n > max_used) n = max_used;
+        append( buf, len, &pos, "mapped" );
+        if (!n) append( buf, len, &pos, " none" );
+        for (i = 0; i < n; i++)
+        {
+            const struct ios_vm_range *r = &scan->used[idx[i]];
+            char tag[16] = "?", share[16] = "";
+
+            if (r->tag >= 0) snprintf( tag, sizeof(tag), "%d", r->tag );
+            if (r->share >= 0) snprintf( share, sizeof(share), " sm %d", r->share );
+            gb( range_size( r ), &whole, &tenth );
+            append( buf, len, &pos, "%s %#llx-%#llx prot %d tag %s%s (%llu.%u GB, %u region%s)",
+                    i ? "," : "", (unsigned long long)r->start, (unsigned long long)r->end, r->prot,
+                    tag, share, whole, tenth, r->regions, r->regions == 1 ? "" : "s" );
+        }
+        append( buf, len, &pos, "; " );
+    }
+    gb( scan->free_total, &whole, &tenth );
+    append( buf, len, &pos, "%llu.%u GB free in all", whole, tenth );
+    return buf;
+}
+
+char *ios_format_probe( char *buf, size_t len, int probe, uint64_t addr, int kr )
+{
+    const char *name = ios_kr_name( kr );
+    char krbuf[24];
+    size_t pos = 0;
+
+    if (!len) return buf;
+    buf[0] = 0;
+    if (!name)
+    {
+        snprintf( krbuf, sizeof(krbuf), "kr %d", kr );
+        name = krbuf;
+    }
+    append( buf, len, &pos, "probe below %#llx: ", (unsigned long long)IOS_VM_BAND_START );
+    switch (probe)
+    {
+    case IOS_PROBE_OK:
+        append( buf, len, &pos, "%#llx 1 GB -> %s (released)", (unsigned long long)addr, name );
+        break;
+    case IOS_PROBE_REFUSED:
+        append( buf, len, &pos, "%#llx 1 GB -> %s; ranges below unused", (unsigned long long)addr, name );
+        break;
+    case IOS_PROBE_NO_RANGE:
+        append( buf, len, &pos, "no free 1 GB range; ranges below unused" );
+        break;
+    default:
+        append( buf, len, &pos, "no host map; ranges below unused" );
+        break;
+    }
     return buf;
 }
 
