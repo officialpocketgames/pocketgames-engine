@@ -13,7 +13,9 @@
  * pseudo-process and released at its end (ios_support.m). Spec 05 item 90: a texture's
  * allocatedSize written back, the control call's ops 8-10. Spec 05 item 91: on iOS shared
  * textures and fences go through the app's share table (dxmt_share_table.h), and no mach-port
- * selector is compiled. Upstream: DXMT a3a6e8f, MIT (see LICENSE).
+ * selector is compiled. Spec 05, the build 111 crash: ReleaseMetalView counts the release
+ * whatever thread calls and posts the app's release to the main queue. Upstream: DXMT a3a6e8f,
+ * MIT (see LICENSE).
  */
 #include <stdatomic.h>
 #include <dlfcn.h>
@@ -1953,13 +1955,17 @@ static NTSTATUS
 _ReleaseMetalView(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
 
+#if defined(DXMT_IOS)
+  /* MYIOSDECK spec 05, the build 111 crash: the records whatever thread calls (a program's end
+     calls with no pseudo-process), then the app's release, a plain release of its shared game
+     layer, posted to the main queue (dxmt_ios_release_metal_view_on_main) */
+  dxmt_ios_view_release((uint64_t)params->handle);
+#else
   void (*pfn_macdrv_view_release_metal_view)(macdrv_metal_view v) = release_metal_view_function();
 
-#if defined(DXMT_IOS)
-  dxmt_ios_proc_view_released((uint64_t)params->handle); /* spec 05 item 89: no longer the program's */
-#endif
   if (pfn_macdrv_view_release_metal_view)
     pfn_macdrv_view_release_metal_view((macdrv_metal_view)params->handle);
+#endif
 
   return STATUS_SUCCESS;
 }
@@ -1967,7 +1973,9 @@ _ReleaseMetalView(void *obj) {
 #if defined(DXMT_IOS)
 /* MYIOSDECK spec 05 item 89: a view an ended program never released. Its layer comes off its
    view on the main thread; asynchronously, so the ending thread never waits for the main thread
-   (which may itself be waiting for the program's end). */
+   (which may itself be waiting for the program's end). Since the build 111 crash, every view
+   release goes this way (dxmt_ios_view_release): the app's release is a plain release of its
+   shared game layer, which must not happen while the main thread commits that layer's tree. */
 void
 dxmt_ios_release_metal_view_on_main(uint64_t view) {
   void (*release)(macdrv_metal_view v) = release_metal_view_function();

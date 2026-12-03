@@ -10,8 +10,12 @@
 //   - the normal path: a released object is never released again at the end; an object both
 //     processes hold (the device) keeps the other's references;
 //   - the floor: never below the tables' own references (extra_own for spec 06's 32-bit table);
-//   - views go to release_view once; a view released normally doesn't;
-//   - a PEB address reused by a later process starts afresh; the table grows past its first size.
+//   - views go to release_view once per create; a view released normally doesn't;
+//   - a PEB address reused by a later process starts afresh; the table grows past its first size;
+//   - (the build 111 crash) a view's release from a thread of no pseudo-process (a program's end):
+//     with one create, that release and then the end hook give exactly one app release, made on
+//     the main queue; build 111's counting, replayed, gave two and freed the shared layer; two
+//     holders: the debt and its payment, its cap; untracked calls; a program's own release.
 // Only the device shows that ntdll calls the hook at a force quit, and the memory coming back
 // (TESTS.md device check 43).
 
@@ -275,6 +279,219 @@ test_views(void) {
   free(s.slots);
 }
 
+/* ---- spec 05, the build 111 crash: a view's release from any thread ----
+   The app's "view" is a retain on its one shared game layer (L): the game view holds one
+   reference of its own, each create adds one, and the app's release (a plain release) takes one
+   back. The ledger's release_view is wired, in the app, to a post onto the main queue; here it
+   posts onto a fake main queue that only the test's main thread drains. */
+
+static const uint64_t L = 0x7f00000a0000ull; /* the shared game layer */
+static uint64_t layer_refs;
+static int layer_freed;      /* its last reference went while the game view still had it */
+static int layer_over;       /* released below zero */
+static unsigned app_releases;
+static pthread_t g_main_thread;
+static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t main_queue[64];
+static unsigned queue_n, posted_off_main, released_off_main;
+
+static void
+app_create_view(void) {
+  layer_refs++; /* the app's create retains the shared layer */
+}
+
+static void
+app_release_view(uint64_t v) {
+  if (!pthread_equal(pthread_self(), g_main_thread))
+    released_off_main++;
+  app_releases++;
+  if (v != L || layer_refs == 0) {
+    layer_over++;
+    return;
+  }
+  if (--layer_refs == 0)
+    layer_freed = 1;
+}
+
+/* what dxmt_ios_release_metal_view_on_main does: dispatch_async to the main queue */
+static void
+post_release_view(uint64_t v) {
+  pthread_mutex_lock(&queue_lock);
+  if (!pthread_equal(pthread_self(), g_main_thread))
+    posted_off_main++;
+  main_queue[queue_n++] = v;
+  pthread_mutex_unlock(&queue_lock);
+}
+
+static void
+drain_main_queue(void) {
+  pthread_mutex_lock(&queue_lock);
+  uint64_t queued[64];
+  unsigned n = queue_n;
+  memcpy(queued, main_queue, sizeof(queued));
+  queue_n = 0;
+  pthread_mutex_unlock(&queue_lock);
+  for (unsigned i = 0; i < n; i++)
+    app_release_view(queued[i]);
+}
+
+static const struct wmp_ops main_ops = {fake_retain, fake_release, fake_retain_count, post_release_view};
+
+static void
+reset_layer(void) {
+  layer_refs = 1; /* the game view's own */
+  layer_freed = layer_over = 0;
+  app_releases = posted_off_main = released_off_main = 0;
+  queue_n = 0;
+}
+
+/* a program's create: the app retains the layer, the ledger counts it (dxmt_ios_proc_view_created) */
+static void
+program_creates_view(struct wmp_state *s, uint64_t owner) {
+  app_create_view();
+  wmp_add_ref(s, L, owner, WMP_VIEW, 0);
+}
+
+/* ntdll's last exiting thread: no TEB any more (ios_current_peb() is NULL), then spec 35's end
+   releases the drawable's view, then DXMT's end hook runs (ios_exit.c's order) */
+struct ending {
+  struct wmp_state *s;
+  uint64_t owner;
+  enum wmp_view_caller pgl_caller; /* as dxmt_ios_view_release decides; PROGRAM with owner 0 is
+                                      how build 111 counted it */
+  enum wmp_release_result pgl_result;
+  uint32_t end_views;
+};
+
+static void *
+ending_thread(void *arg) {
+  struct ending *e = arg;
+  e->pgl_result = wmp_view_release(e->s, L, 0, e->pgl_caller);
+  struct wmp_end end;
+  wmp_take_ended(e->s, e->owner, 1000000, &end);
+  for (uint32_t i = 0; i < end.count; i++)
+    if (end.records[i].kind == WMP_VIEW)
+      e->end_views += (uint32_t)end.records[i].count; /* the "and <n> views" of the line */
+  wmp_give_back(&main_ops, end.records, end.count);
+  free(end.records);
+  return NULL;
+}
+
+static void
+end_on_ending_thread(struct ending *e) {
+  pthread_t thread;
+  pthread_create(&thread, NULL, ending_thread, e);
+  pthread_join(thread, NULL);
+}
+
+static void
+test_view_release_from_ending_thread(void) {
+  g_main_thread = pthread_self();
+
+  /* build 111 as it was: the end thread's release counted nothing (no owner), so the end
+     released the view again; the second program's end freed the shared layer */
+  reset_layer();
+  struct wmp_state old = WMP_STATE_INIT(&main_ops);
+  for (int run = 0; run < 2; run++) {
+    program_creates_view(&old, A);
+    struct ending e = {&old, A, WMP_CALLER_PROGRAM, WMP_UNCOUNTED, 0};
+    end_on_ending_thread(&e);
+    CHECK(e.pgl_result == WMP_UNCOUNTED && e.end_views == 1); /* "… and 1 views" */
+    drain_main_queue();
+  }
+  CHECK(app_releases == 4 && layer_freed); /* two creates, four releases: the layer went */
+  free(old.slots);
+
+  /* now: one create, its release from the ending thread (no pseudo-process), then the end hook:
+     exactly one app release, made on the main queue; the layer keeps the game view's reference */
+  reset_layer();
+  struct wmp_state s = WMP_STATE_INIT(&main_ops);
+  for (int run = 0; run < 3; run++) { /* the same program again and again in one app run */
+    program_creates_view(&s, A);
+    CHECK(layer_refs == 2);
+    struct ending e = {&s, A, WMP_CALLER_NO_PROCESS, WMP_UNCOUNTED, 0};
+    end_on_ending_thread(&e);
+    CHECK(e.pgl_result == WMP_LAST_VIEW);
+    CHECK(e.end_views == 0); /* "… and 0 views": nothing left for the end */
+    CHECK(app_releases == (unsigned)run && queue_n == 1); /* posted, not yet made */
+    drain_main_queue();
+    CHECK(app_releases == (unsigned)run + 1 && layer_refs == 1);
+  }
+  CHECK(posted_off_main == 3 && released_off_main == 0 && !layer_freed && layer_over == 0);
+  CHECK(s.used == 0);
+
+  /* a program whose release comes from its own thread: one release, on the main queue too */
+  reset_layer();
+  program_creates_view(&s, B);
+  CHECK(wmp_view_release(&s, L, B, WMP_CALLER_PROGRAM) == WMP_LAST_VIEW);
+  CHECK(app_releases == 0 && queue_n == 1);
+  struct wmp_end b_end;
+  wmp_take_ended(&s, B, 1000000, &b_end);
+  CHECK(b_end.count == 0); /* its end finds nothing */
+  free(b_end.records);
+  drain_main_queue();
+  CHECK(app_releases == 1 && layer_refs == 1 && released_off_main == 0);
+
+  /* a program that ends without releasing at all: its end releases once per create */
+  reset_layer();
+  program_creates_view(&s, A);
+  program_creates_view(&s, A); /* two swap chains' views: one record, count 2 */
+  struct wmp_end end;
+  wmp_take_ended(&s, A, 1000000, &end);
+  CHECK(end.count == 1 && end.records[0].count == 2);
+  wmp_give_back(&main_ops, end.records, end.count);
+  free(end.records);
+  drain_main_queue();
+  CHECK(app_releases == 2 && layer_refs == 1 && !layer_freed);
+
+  /* two processes hold the view; a release from no pseudo-process is owed, and paid by the first
+     holder to end (it releases nothing); the other's own release is its one */
+  reset_layer();
+  program_creates_view(&s, A);
+  program_creates_view(&s, B);
+  CHECK(layer_refs == 3);
+  struct ending a = {&s, A, WMP_CALLER_NO_PROCESS, WMP_UNCOUNTED, 0};
+  end_on_ending_thread(&a);
+  CHECK(a.pgl_result == WMP_DEBT && a.end_views == 0);
+  CHECK(wmp_find(&s, L, WMP_OWNER_DEBT) < 0); /* paid at A's end */
+  CHECK(wmp_view_release(&s, L, B, WMP_CALLER_PROGRAM) == WMP_LAST_VIEW);
+  drain_main_queue();
+  CHECK(app_releases == 2 && layer_refs == 1 && !layer_freed && s.used == 0);
+
+  /* the debt never grows past what the holders hold */
+  reset_layer();
+  program_creates_view(&s, A);
+  program_creates_view(&s, B);
+  CHECK(wmp_view_release(&s, L, 0, WMP_CALLER_NO_PROCESS) == WMP_DEBT);
+  CHECK(wmp_view_release(&s, L, 0, WMP_CALLER_NO_PROCESS) == WMP_DEBT);
+  CHECK(wmp_view_release(&s, L, 0, WMP_CALLER_NO_PROCESS) == WMP_UNCOUNTED); /* owed 2 of 2 */
+  long debt = wmp_find(&s, L, WMP_OWNER_DEBT);
+  CHECK(debt >= 0 && s.slots[debt].count == 2);
+  struct wmp_end end_a, end_b;
+  wmp_take_ended(&s, A, 1000000, &end_a);
+  wmp_take_ended(&s, B, 1000000, &end_b);
+  CHECK(end_a.count == 1 && end_a.records[0].count == 0 && end_b.count == 1 && end_b.records[0].count == 0);
+  CHECK(s.used == 0);
+  free(end_a.records);
+  free(end_b.records);
+  drain_main_queue();
+  queue_n = 0;
+
+  /* untracked calls (spec 33's frontend) neither count nor uncount, but still release; a null
+     view does nothing */
+  reset_layer();
+  program_creates_view(&s, A);
+  CHECK(wmp_view_release(&s, L, A, WMP_CALLER_UNTRACKED) == WMP_UNCOUNTED);
+  CHECK(wmp_find(&s, L, A) >= 0 && queue_n == 1);
+  CHECK(wmp_view_release(&s, 0, A, WMP_CALLER_PROGRAM) == WMP_UNCOUNTED && queue_n == 1);
+  CHECK(wmp_view_release(&s, 0, 0, WMP_CALLER_NO_PROCESS) == WMP_UNCOUNTED && queue_n == 1);
+  wmp_take_ended(&s, A, 1000000, &end);
+  CHECK(end.count == 1 && end.records[0].count == 1);
+  free(end.records);
+  queue_n = 0;
+  free(s.slots);
+}
+
 static void
 test_reuse_and_growth(void) {
   reset();
@@ -324,6 +541,7 @@ main(void) {
   test_waits_for_work();
   test_floor();
   test_views();
+  test_view_release_from_ending_thread();
   test_reuse_and_growth();
   test_ignored();
   printf("test_proc_objects: %d checks, %d failures\n", g_checks, g_failures);

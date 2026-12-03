@@ -163,9 +163,11 @@ void dxmt_ios_proc_created(uint64_t object);
 /* the program retains / releases `object`; these do the retain or release */
 void dxmt_ios_proc_retain(uint64_t object);
 void dxmt_ios_proc_release(uint64_t object);
-/* a Metal view made for the program, and its normal release */
+/* a Metal view made for the program */
 void dxmt_ios_proc_view_created(uint64_t view);
-void dxmt_ios_proc_view_released(uint64_t view);
+/* spec 05, the build 111 crash: winemetal's ReleaseMetalView from any thread (a program's end
+   calls with no pseudo-process): the records, then the app's release on the main queue */
+void dxmt_ios_view_release(uint64_t view);
 /* winemetal_unix.c: the app's view release, on the main thread (asynchronous) */
 void dxmt_ios_release_metal_view_on_main(uint64_t view);
 

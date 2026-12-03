@@ -888,9 +888,21 @@ dxmt_ios_proc_view_created(uint64_t view) {
   proc_add(view, WMP_VIEW);
 }
 
+/* Spec 05, the build 111 crash: winemetal's ReleaseMetalView, from whatever thread. The records
+   first (a caller with no pseudo-process is a program's end, its TEB already gone: spec 35's
+   drawables), then the app's release, posted to the main queue (proc_release_view): one release
+   per create, never off the main thread. */
 void
-dxmt_ios_proc_view_released(uint64_t view) {
-  proc_drop(view);
+dxmt_ios_view_release(uint64_t view) {
+  enum wmp_view_caller caller = WMP_CALLER_PROGRAM;
+  uint64_t owner = 0;
+  if (t_untracked)
+    caller = WMP_CALLER_UNTRACKED;
+  else if (ios_current_peb && !ios_current_peb())
+    caller = WMP_CALLER_NO_PROCESS;
+  else
+    owner = proc_owner();
+  wmp_view_release(&g_procs, view, owner, caller);
 }
 
 /* allocatedSize where Metal reports it; a texture view, or a texture made on a buffer, shares
@@ -947,7 +959,7 @@ dxmt_ios_process_ended(const void *peb) {
     for (uint32_t i = 0; i < end.count; i++) {
       struct wmp_record *r = &end.records[i];
       if (r->kind == WMP_VIEW) {
-        views++;
+        views += (uint32_t)r->count; /* the releases its creates still owe (spec 05, build 111) */
         continue;
       }
       objects++;
