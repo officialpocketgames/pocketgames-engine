@@ -55,6 +55,8 @@ struct oa_handle
     int pending_error;     /* round 6 item 9: an ALC error the call log read, kept for the program */
     uint64_t al_at_open;   /* round 6 item 10: the al* call count when the device opened */
     unsigned int strings_logged;   /* round 6 item 12: a context's alGetString answers logged */
+    int64_t clock_at_open;         /* a device's ALC_DEVICE_CLOCK_SOFT when it opened (-1: none) */
+    uint64_t wall_at_open;         /* oa_clock() then */
 };
 
 struct oa_proc
@@ -808,10 +810,143 @@ static void log_alc_integer( const uint64_t *a )
  * program that probes OpenAL and then drops it shows here what it checked last. */
 #define OA_RECENT 16
 #define OA_CLOSE_DUMPS 8
-static struct { uint32_t func; uint64_t a0, a1, ret; int has_out; uint32_t out; } recent[OA_RECENT];
+static struct { uint32_t func; uint64_t a0, a1, ret; int has_out; uint32_t out; unsigned int tid; } recent[OA_RECENT];
 static volatile uint32_t recent_next;
 static volatile uint32_t func_counts[OAF_COUNT];
 static int close_dumps;   /* lock held */
+
+/* OpenAL Soft's device clock (ALC_SOFT_device_clock: ns of audio its mixer produced), -1 when not
+ * available. alcGetInteger64vSOFT is taken from alcGetProcAddress once. */
+typedef void (*oa_get_int64_fn)( ALCdevice *device, ALCenum param, ALCsizei size, int64_t *values );
+static oa_get_int64_fn get_int64;
+static pthread_once_t get_int64_once = PTHREAD_ONCE_INIT;
+
+static void get_int64_init( void )
+{
+    if (oa_api->alcGetProcAddress)
+        get_int64 = (oa_get_int64_fn)oa_api->alcGetProcAddress( NULL, "alcGetInteger64vSOFT" );
+}
+
+static int64_t device_clock_ns( ALCdevice *device )
+{
+    int64_t v = -1;
+
+    pthread_once( &get_int64_once, get_int64_init );
+    if (!get_int64 || !device) return -1;
+    get_int64( device, 0x1600 /* ALC_DEVICE_CLOCK_SOFT */, 1, &v );
+    return v;
+}
+
+/* Each thread that makes al* calls gets a number, and its end is logged (the first 16) with its
+ * count and last call: a program thread that ends early shows what it did. */
+#define OA_THREAD_LINES 16
+struct oa_thread
+{
+    unsigned int id;
+    uint64_t calls;
+    uint32_t last_func;
+    uint64_t last_a0, last_a1, last_ret;
+};
+static pthread_key_t thread_key;
+static pthread_once_t thread_key_once = PTHREAD_ONCE_INIT;
+static volatile int32_t thread_ids, thread_lines;
+
+static void thread_end( void *p )
+{
+    struct oa_thread *t = p;
+
+    if (t->calls && __atomic_fetch_add( &thread_lines, 1, __ATOMIC_RELAXED ) < OA_THREAD_LINES)
+        iom_log( LOG_PREFIX, "thread t%u ended after %llu al calls; its last: %s(%#llx, %#llx) -> %#llx", t->id,
+                 (unsigned long long)t->calls, oa_info[t->last_func].name, (unsigned long long)t->last_a0,
+                 (unsigned long long)t->last_a1, (unsigned long long)t->last_ret );
+    free( t );
+}
+
+static void thread_key_init( void )
+{
+    pthread_key_create( &thread_key, thread_end );
+}
+
+/* the calling thread's number, after counting this call (0 when it can't be kept) */
+static unsigned int this_thread( uint32_t func, const uint64_t *a, uint64_t ret )
+{
+    struct oa_thread *t;
+
+    pthread_once( &thread_key_once, thread_key_init );
+    if (!(t = pthread_getspecific( thread_key )))
+    {
+        if (!(t = calloc( 1, sizeof(*t) ))) return 0;
+        t->id = (unsigned int)__atomic_add_fetch( &thread_ids, 1, __ATOMIC_RELAXED );
+        pthread_setspecific( thread_key, t );
+    }
+    t->calls++;
+    t->last_func = func;
+    t->last_a0 = a[0];
+    t->last_a1 = a[1];
+    t->last_ret = ret;
+    return t->id;
+}
+
+/* the first 64 alGet* answers while a device is open (counted again at each alcOpenDevice) */
+#define OA_GETTER_LINES 64
+static volatile int32_t getter_lines;
+
+static const char *al_param_name( int32_t p )
+{
+    switch (p)
+    {
+    case 0x1001: return "AL_CONE_INNER_ANGLE";
+    case 0x1002: return "AL_CONE_OUTER_ANGLE";
+    case 0x1003: return "AL_PITCH";
+    case 0x1004: return "AL_POSITION";
+    case 0x1005: return "AL_DIRECTION";
+    case 0x1006: return "AL_VELOCITY";
+    case 0x1007: return "AL_LOOPING";
+    case 0x1009: return "AL_BUFFER";
+    case 0x100A: return "AL_GAIN";
+    case 0x100D: return "AL_MIN_GAIN";
+    case 0x100E: return "AL_MAX_GAIN";
+    case 0x100F: return "AL_ORIENTATION";
+    case 0x1010: return "AL_SOURCE_STATE";
+    case 0x1015: return "AL_BUFFERS_QUEUED";
+    case 0x1016: return "AL_BUFFERS_PROCESSED";
+    case 0x1020: return "AL_REFERENCE_DISTANCE";
+    case 0x1021: return "AL_ROLLOFF_FACTOR";
+    case 0x1022: return "AL_CONE_OUTER_GAIN";
+    case 0x1023: return "AL_MAX_DISTANCE";
+    case 0x1024: return "AL_SEC_OFFSET";
+    case 0x1025: return "AL_SAMPLE_OFFSET";
+    case 0x1026: return "AL_BYTE_OFFSET";
+    case 0x1027: return "AL_SOURCE_TYPE";
+    case 0x2001: return "AL_FREQUENCY";
+    case 0x2002: return "AL_BITS";
+    case 0x2003: return "AL_CHANNELS";
+    case 0x2004: return "AL_SIZE";
+    case 0xC000: return "AL_DOPPLER_FACTOR";
+    case 0xC001: return "AL_DOPPLER_VELOCITY";
+    case 0xC003: return "AL_SPEED_OF_SOUND";
+    case 0xD000: return "AL_DISTANCE_MODEL";
+    }
+    return NULL;
+}
+
+static void log_getter( uint32_t func, const uint64_t *a, uint32_t value )
+{
+    const char *name = oa_info[func].name;
+    /* source, buffer, effect, filter and slot getters: (object, parameter, ...); the others: (parameter, ...) */
+    int object = !strncmp( name, "alGetSource", 11 ) || !strncmp( name, "alGetBuffer", 11 ) ||
+                 !strncmp( name, "alGetEffect", 11 ) || !strncmp( name, "alGetFilter", 11 ) ||
+                 !strncmp( name, "alGetAuxiliary", 14 );
+    int32_t param = (int32_t)(object ? a[1] : a[0]);
+    const char *pname = al_param_name( param );
+    char obj[32];
+
+    if (__atomic_fetch_add( &getter_lines, 1, __ATOMIC_RELAXED ) >= OA_GETTER_LINES) return;
+    if (object) snprintf( obj, sizeof(obj), "%u, ", (unsigned int)a[0] );
+    else obj[0] = 0;
+    iom_log( LOG_PREFIX, "%s(%s%s%s%#x) -> %#x", name, obj, pname ? pname : "", pname ? " " : "",
+             (unsigned int)param, value );
+}
 
 static void record_al_call( uint32_t func, const uint64_t *a, uint64_t ret )
 {
@@ -824,7 +959,8 @@ static void record_al_call( uint32_t func, const uint64_t *a, uint64_t ret )
     /* an alGet* call: the first word it wrote through its last pointer argument (the answer the
      * program read), e.g. a source state or a buffer property */
     recent[i].has_out = 0;
-    if (!strncmp( oa_info[func].name, "alGet", 5 ) && !(oa_info[func].flags & OA_STR) && oa_info[func].ptrmask)
+    if (!strncmp( oa_info[func].name, "alGet", 5 ) && !(oa_info[func].flags & OA_STR) && oa_info[func].ptrmask &&
+        func != OAF_alGetEnumValue)   /* its pointer is the name it asks for, not an answer */
     {
         unsigned int k = 31 - (unsigned int)__builtin_clz( oa_info[func].ptrmask );
         const void *p = (const void *)(uintptr_t)a[k];
@@ -835,6 +971,8 @@ static void record_al_call( uint32_t func, const uint64_t *a, uint64_t ret )
             recent[i].has_out = 1;
         }
     }
+    recent[i].tid = this_thread( func, a, ret );
+    if (recent[i].has_out) log_getter( func, a, recent[i].out );
     __atomic_add_fetch( &func_counts[func], 1, __ATOMIC_RELAXED );
 }
 
@@ -862,15 +1000,16 @@ static void dump_before_close( uint32_t device )
                                      (unsigned long long)recent[i].ret );
             if (recent[i].has_out)
                 len += (size_t)snprintf( line + len, sizeof(line) - len, " [%#x]", recent[i].out );
+            len += (size_t)snprintf( line + len, sizeof(line) - len, " t%u", recent[i].tid );
         }
         iom_log( LOG_PREFIX, "before alcCloseDevice(%#x), the last al calls (%u): %s", device, part + 1, line );
     }
     len = 0;
 
-    /* the 12 most frequent since the device opened */
+    /* every function called since the device opened, most frequent first (the line's room allowing) */
     memset( taken, 0, sizeof(taken) );
     len = 0;
-    for (shown = 0; shown < 12; shown++)
+    for (shown = 0; shown < OAF_COUNT && len < sizeof(line) - 64; shown++)
     {
         uint32_t most = 0;
         best = OAF_COUNT;
@@ -881,6 +1020,61 @@ static void dump_before_close( uint32_t device )
         len += (size_t)snprintf( line + len, sizeof(line) - len, "%s%s %u", shown ? ", " : "", oa_info[best].name, most );
     }
     iom_log( LOG_PREFIX, "al calls since the device opened, by function: %s", len ? line : "none" );
+
+    /* whether OpenAL Soft's output consumed anything while it was open (its own device clock) */
+    {
+        struct oa_handle *h = handle_get( device, H_DEVICE );
+        int64_t now = h ? device_clock_ns( h->host ) : -1;
+
+        if (h && now >= 0 && h->clock_at_open >= 0)
+            iom_log( LOG_PREFIX, "device %#x: its clock advanced %lld ms in the %llu ms it was open", device,
+                     (long long)((now - h->clock_at_open) / 1000000), (unsigned long long)((oa_clock() - h->wall_at_open) / 1000000) );
+        else iom_log( LOG_PREFIX, "device %#x: its clock isn't available", device );
+    }
+}
+
+/* A program read AL_BUFFERS_PROCESSED and got 0 (the first 8 times): is the source playing, how
+ * many buffers are queued, where is it, and is the device's clock moving? (al call path) */
+#define OA_PROCESSED_LINES 8
+static volatile int32_t processed_lines;
+
+static void log_processed_zero( ALuint source )
+{
+    const struct oa_api *api = oa_api;
+    ALint state = 0, queued = 0, offset = 0;
+    int64_t clock = -1, at_open = -1;
+    uint64_t wall = 0, now = oa_clock();
+    unsigned int i;
+
+    if (__atomic_fetch_add( &processed_lines, 1, __ATOMIC_RELAXED ) >= OA_PROCESSED_LINES) return;
+    if (!api->alIsSource || !api->alGetSourcei || !api->alIsSource( source ))   /* no error left for the program */
+    {
+        iom_log( LOG_PREFIX, "AL_BUFFERS_PROCESSED 0 on %u, not a source", source );
+        return;
+    }
+    api->alGetSourcei( source, 0x1010, &state );    /* AL_SOURCE_STATE */
+    api->alGetSourcei( source, 0x1015, &queued );   /* AL_BUFFERS_QUEUED */
+    api->alGetSourcei( source, 0x1025, &offset );   /* AL_SAMPLE_OFFSET */
+    pthread_mutex_lock( &lock );
+    for (i = 0; i < OA_MAX_HANDLES; i++)
+        if (handles[i].kind == H_CONTEXT && handles[i].host == tls_applied)
+        {
+            struct oa_handle *d = handle_get( handles[i].device, H_DEVICE );
+            if (d)
+            {
+                clock = device_clock_ns( d->host );
+                at_open = d->clock_at_open;
+                wall = d->wall_at_open;
+            }
+            break;
+        }
+    pthread_mutex_unlock( &lock );
+    iom_log( LOG_PREFIX, "AL_BUFFERS_PROCESSED 0 on %u: state %#x (%s), %d queued, sample offset %d; device clock "
+             "%s%lld ms in %llu ms since it opened", source, (unsigned int)state,
+             state == 0x1012 ? "playing" : state == 0x1011 ? "initial" : state == 0x1013 ? "paused" :
+             state == 0x1014 ? "stopped" : "?", queued, offset, clock < 0 || at_open < 0 ? "not available, " : "+",
+             clock < 0 || at_open < 0 ? 0ll : (long long)((clock - at_open) / 1000000),
+             (unsigned long long)(wall ? (now - wall) / 1000000 : 0) );
 }
 
 /* the al* calls and alSourcePlay(v) of the last 10 s, while there are any */
@@ -928,6 +1122,12 @@ static uint64_t alc_call( uint32_t func, const uint64_t *a, const void *peb )
         log_device_open( peb, dev );
         handle_get( id, H_DEVICE )->al_at_open = __atomic_load_n( &al_total, __ATOMIC_RELAXED );
         memset( (void *)func_counts, 0, sizeof(func_counts) );   /* device report 2026-12-04: counts since this open */
+        __atomic_store_n( &getter_lines, 0, __ATOMIC_RELAXED );   /* and 64 more getter answers */
+        {
+            struct oa_handle *opened = handle_get( id, H_DEVICE );
+            opened->clock_at_open = device_clock_ns( dev );   /* is its output pulling? (dump_before_close) */
+            opened->wall_at_open = oa_clock();
+        }
         return id;
     case OAF_alcCloseDevice:
         if (!(h = handle_get( (uint32_t)a[0], H_DEVICE ))) return api->alcCloseDevice( NULL );
@@ -1240,6 +1440,15 @@ static oa_status openal_call( struct openal32_call_params *params, int wow64 )
         record_al_call( func, a, params->ret );   /* device report 2026-12-04 */
         if (func == OAF_alIsExtensionPresent) log_query( func, A_P(0), params->ret ? "1" : "0" );
         else if (func == OAF_alGetString) log_al_string( a, params->ret );   /* round 6 item 12 */
+        else if (func == OAF_alGetEnumValue)   /* device report: the name asked for and its value */
+        {
+            char value[16];
+            snprintf( value, sizeof(value), "%#x", (unsigned int)params->ret );
+            log_query( func, A_P(0), value );
+        }
+        else if (func == OAF_alGetSourcei && A_I(1) == 0x1016 /* AL_BUFFERS_PROCESSED */ && A_P(2) &&
+                 !*(const ALint *)A_P(2))
+            log_processed_zero( A_U(0) );
         else if (func == OAF_EAXSet || func == OAF_EAXGet) log_eax( func, a, params->ret );
         return 0;
     }

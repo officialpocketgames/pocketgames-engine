@@ -262,6 +262,11 @@ const char *w32ios_style_event( uint32_t old_style, uint32_t new_style )
     return NULL;
 }
 
+int w32ios_larger_than_monitor( int w, int h, int mon_w, int mon_h )
+{
+    return w > mon_w + 64 || h > mon_h + 64;
+}
+
 enum w32ios_winptr w32ios_win_ptr_kind( enum w32ios_winptr found, int is_desktop )
 {
     if ((found == W32IOS_WINPTR_NONE || found == W32IOS_WINPTR_OTHER) && is_desktop) return W32IOS_WINPTR_DESKTOP;

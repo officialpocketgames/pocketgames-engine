@@ -67,6 +67,8 @@ struct w32ios_proc
     struct w32ios_screen_log screen_log;
     /* top-level window events logged for this process (show, hide, z-order; capped) */
     LONG             window_events;
+    /* window sizes larger than the virtual monitor logged for this process (capped) */
+    LONG             large_sizes;
     /* class.c */
     struct list      pp_class_list;
     /* dce.c */
@@ -234,6 +236,16 @@ void w32ios_foreground_asked( HWND hwnd );
  * program's answer w x h for one of enum w32ios_screen_call; GetSystemMetrics(ForDpi) and
  * GetDeviceCaps answers for one index, completed with the other dimension */
 void w32ios_screen_answer( int call, int w, int h );
+
+/* Window sizes larger than the virtual monitor (w32ios_driver.c): which API the calling thread
+ * is in (set for the duration of NtUserSetWindowPos, NtUserMoveWindow, NtUserShowWindow,
+ * NtUserSetWindowPlacement and NtUserEndDeferWindowPosEx, restored on return), and a size
+ * answer of GetWindowRect / GetClientRect. */
+const char *w32ios_size_api_set( const char *api );
+static inline void w32ios_size_api_restore( const char **prev ) { w32ios_size_api_set( *prev ); }
+#define W32IOS_SIZE_API( name ) \
+    const char *w32ios_prev_size_api __attribute__((cleanup(w32ios_size_api_restore))) = w32ios_size_api_set( name )
+void w32ios_size_answer( HWND hwnd, const char *api, const RECT *rect );
 void w32ios_screen_metric( int index, int value, UINT dpi, BOOL for_dpi );
 
 /* ---------------------------------------------------------------- Part F: XInput */

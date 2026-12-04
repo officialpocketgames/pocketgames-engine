@@ -1,0 +1,83 @@
+Spec 12 (relayed, a window size three times the virtual monitor): the APIs that set a window's
+size name themselves for the size log (W32IOS_SIZE_API: SetWindowPos, MoveWindow, ShowWindow,
+SetWindowPlacement, EndDeferWindowPos), and GetWindowRect / GetClientRect report their answers
+(w32ios_size_answer); w32ios_driver.c logs any size larger than the virtual monitor. Line
+numbers are those after the patches up to S12R9-19-desktop-win-ptr.patch.
+
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -2517,6 +2517,9 @@
+  */
+ BOOL WINAPI NtUserMoveWindow( HWND hwnd, INT x, INT y, INT cx, INT cy, BOOL repaint )
+ {
++#ifdef WINE_IOS
++    W32IOS_SIZE_API( "MoveWindow" );   /* spec 12: who set a size, in the log */
++#endif
+     int flags = SWP_NOZORDER | SWP_NOACTIVATE;
+     if (!repaint) flags |= SWP_NOREDRAW;
+     TRACE( "%p %d,%d %dx%d %d\n", hwnd, x, y, cx, cy, repaint );
+@@ -3100,6 +3103,9 @@
+  */
+ BOOL WINAPI NtUserSetWindowPlacement( HWND hwnd, const WINDOWPLACEMENT *wpl )
+ {
++#ifdef WINE_IOS
++    W32IOS_SIZE_API( "SetWindowPlacement" );   /* spec 12 */
++#endif
+     UINT flags = PLACE_MAX | PLACE_RECT;
+     if (!wpl) return FALSE;
+     if (wpl->length != sizeof(*wpl))
+@@ -4037,6 +4043,9 @@
+  */
+ BOOL WINAPI NtUserSetWindowPos( HWND hwnd, HWND after, INT x, INT y, INT cx, INT cy, UINT flags )
+ {
++#ifdef WINE_IOS
++    W32IOS_SIZE_API( "SetWindowPos" );   /* spec 12 */
++#endif
+     WINDOWPOS winpos;
+ 
+     TRACE( "hwnd %p, after %p, %d,%d (%dx%d), flags %08x\n", hwnd, after, x, y, cx, cy, flags );
+@@ -4198,6 +4207,9 @@
+  */
+ BOOL WINAPI NtUserEndDeferWindowPosEx( HDWP hdwp, BOOL async )
+ {
++#ifdef WINE_IOS
++    W32IOS_SIZE_API( "EndDeferWindowPos" );   /* spec 12 */
++#endif
+     WINDOWPOS *winpos;
+     DWP *dwp;
+     int i;
+@@ -4979,6 +4991,9 @@
+  */
+ BOOL WINAPI NtUserShowWindow( HWND hwnd, INT cmd )
+ {
++#ifdef WINE_IOS
++    W32IOS_SIZE_API( "ShowWindow" );   /* spec 12 */
++#endif
+     HWND full_handle;
+ 
+     if (is_broadcast(hwnd))
+@@ -6166,12 +6181,24 @@
+     case NtUserCallHwndParam_GetWindowRect:
+     {
+         struct get_window_rects_params *params = (void *)param;
++#ifdef WINE_IOS
++        BOOL ret = get_window_rect( hwnd, params->rect, params->dpi );
++        if (ret) w32ios_size_answer( hwnd, "GetWindowRect", params->rect );   /* spec 12 */
++        return ret;
++#else
+         return get_window_rect( hwnd, params->rect, params->dpi );
++#endif
+     }
+     case NtUserCallHwndParam_GetClientRect:
+     {
+         struct get_window_rects_params *params = (void *)param;
++#ifdef WINE_IOS
++        BOOL ret = get_client_rect( hwnd, params->rect, params->dpi );
++        if (ret) w32ios_size_answer( hwnd, "GetClientRect", params->rect );   /* spec 12 */
++        return ret;
++#else
+         return get_client_rect( hwnd, params->rect, params->dpi );
++#endif
+     }
+     case NtUserCallHwndParam_GetPresentRect:
+     {

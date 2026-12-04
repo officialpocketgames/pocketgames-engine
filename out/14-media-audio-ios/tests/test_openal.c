@@ -7,6 +7,7 @@
 // context, the two-step strings and extension filtering, the "unsupported" and "device opened"
 // logs, the app-inactive pause, and the pseudo-process end hook.
 
+#include <pthread.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -147,7 +148,19 @@ static void f_alBufferData( ALuint id, ALenum format, const ALvoid *data, ALsize
 }
 static void f_alSourcefv( ALuint id, ALenum p, const ALfloat *v ) { memcpy( source_v, v, sizeof(source_v) ); ctx_at_call = thread_ctx; }
 static void f_alSourcef( ALuint id, ALenum p, ALfloat v ) { source_v[0] = v; ctx_at_call = thread_ctx; }
-static void f_alGetSourcei( ALuint id, ALenum p, ALint *v ) { *v = 0x1012; /* AL_PLAYING */ }
+static void f_alGetSourcei( ALuint id, ALenum p, ALint *v )
+{
+    *v = p == 0x1016 ? 0 : p == 0x1015 ? 4 : p == 0x1025 ? 0 : 0x1012;   /* processed, queued, offset, state */
+}
+static ALboolean f_alIsSource( ALuint id ) { return 1; }
+static ALenum f_alGetEnumValue( const ALchar *name ) { return 0x10010; }
+/* OpenAL Soft's device clock (ALC_SOFT_device_clock), through alcGetProcAddress */
+static int64_t fake_dev_clock = 1000000000;
+static void f_alcGetInteger64vSOFT( ALCdevice *d, ALCenum p, ALCsizei n, int64_t *v ) { if (p == 0x1600) *v = fake_dev_clock; }
+static void *f_alcGetProcAddress( ALCdevice *d, const ALCchar *name )
+{
+    return !strcmp( name, "alcGetInteger64vSOFT" ) ? (void *)f_alcGetInteger64vSOFT : NULL;
+}
 
 static struct oa_api fake =
 {
@@ -157,7 +170,8 @@ static struct oa_api fake =
     .alcGetIntegerv = f_alcGetIntegerv, .alcIsExtensionPresent = f_alcIsExtensionPresent,
     .alcDevicePauseSOFT = f_alcDevicePauseSOFT, .alcDeviceResumeSOFT = f_alcDeviceResumeSOFT,
     .alGetString = f_alGetString, .alBufferData = f_alBufferData, .alSourcefv = f_alSourcefv,
-    .alSourcef = f_alSourcef, .alGetSourcei = f_alGetSourcei,
+    .alSourcef = f_alSourcef, .alGetSourcei = f_alGetSourcei, .alIsSource = f_alIsSource,
+    .alGetEnumValue = f_alGetEnumValue, .alcGetProcAddress = f_alcGetProcAddress,
     .alcGetError = f_alcGetError, .alGetError = f_alGetError, .alIsExtensionPresent = f_alIsExtensionPresent,
     .alSourcePlay = f_alSourcePlay, .alGetProcAddress = f_alGetProcAddress,
     .alGenSources = f_alGenSources, .alGenBuffers = f_alGenBuffers,
@@ -177,6 +191,15 @@ static uint64_t call( int wow64, uint32_t func, uint64_t a0, uint64_t a1, uint64
 #define P(x) ((uint64_t)(uintptr_t)(x))
 
 static uint32_t f32bits( float f ) { uint32_t u; memcpy( &u, &f, 4 ); return u; }
+
+static uint64_t call( int wow64, uint32_t func, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4 );
+
+/* a thread that makes one al call and ends (the device report's short-lived thread) */
+static void *one_call_thread( void *arg )
+{
+    call( 0, OAF_alSourcef, 5, 0x100a, 0x3f000000, 0, 0 );
+    return NULL;
+}
 
 int main( void )
 {
@@ -529,11 +552,32 @@ int main( void )
         C64( alGenBuffers, 0, P(ids), 0, 0, 0 );
         C64( alSourcef, 10, 0x100a, f32bits( 1.0f ), 0, 0 );
         C64( alGetSourcei, 10, 0x1010, P(v), 0, 0 );   /* AL_SOURCE_STATE: the answer is in the dump */
+        /* AL_BUFFERS_PROCESSED 0: the source's state, queue and offset, and the clock of the
+         * current context's device */
+        {
+            uint64_t c = C64( alcCreateContext, d, 0, 0, 0, 0 );
+
+            CHECK_INT( C64( alcMakeContextCurrent, c, 0, 0, 0, 0 ), ALC_TRUE );
+            fake_dev_clock += 5000000;
+            C64( alGetSourcei, 10, 0x1016, P(v), 0, 0 );
+            CHECK_INT( test_log_count( "[openal] AL_BUFFERS_PROCESSED 0 on 10: state 0x1012 (playing), 4 queued, "
+                                       "sample offset 0; device clock +5 ms in 0 ms since it opened" ), 1 );
+            C64( alcMakeContextCurrent, 0, 0, 0, 0, 0 );
+            C64( alcDestroyContext, c, 0, 0, 0, 0 );
+        }
+        /* a name asked through alGetEnumValue, and its value */
+        CHECK_INT( C64( alGetEnumValue, P("AL_FORMAT_MONO_FLOAT32"), 0, 0, 0, 0 ), 0x10010 );
+        CHECK_INT( test_log_count( "[openal] alGetEnumValue(\"AL_FORMAT_MONO_FLOAT32\") -> 0x10010" ), 1 );
+        CHECK_INT( test_log_count( "alGetEnumValue(0x" ), 0 );   /* not taken for a getter */
         CHECK_INT( test_log_count( "[openal] alGenSources(3) -> 10 11 12" ), 1 );
         CHECK_INT( test_log_count( "[openal] alGenBuffers(0) -> nothing" ), 1 );
+        fake_dev_clock += 25000000;   /* the output produced 25 ms while the device was open */
         CHECK_INT( C64( alcCloseDevice, d, 0, 0, 0, 0 ), ALC_TRUE );
-        CHECK_INT( test_log_count( ", 4 al calls since it opened" ), 1 );
-        CHECK_INT( test_log_count( "alGetSourcei(0xa, 0x1010) -> 0 [0x1012]" ), 1 );
+        CHECK_INT( test_log_count( ", 6 al calls since it opened" ), 1 );
+        CHECK_INT( test_log_count( ": its clock advanced 30 ms in the 0 ms it was open" ), 1 );
+        CHECK_INT( test_log_count( "alGetSourcei(0xa, 0x1010) -> 0 [0x1012] t1" ), 1 );
+        /* each alGet* answer while a device is open, with the parameter named */
+        CHECK_INT( test_log_count( "[openal] alGetSourcei(10, AL_SOURCE_STATE 0x1010) -> 0x1012" ), 1 );
         /* device report 2026-12-04: what the program did last, and how often, before it closed */
         CHECK_INT( test_log_count( "[openal] before alcCloseDevice(0x" ), 2 );   /* 16 calls, 8 a line */
         CHECK_INT( test_log_count( "the last al calls (1): " ), 1 );
@@ -626,6 +670,16 @@ int main( void )
     fake_now += 10000000000ull;
     C64( alSourcef, 1, 0x100a, f32bits( 0.5f ), 0, 0 );
     CHECK_INT( test_log_count( "[openal] last 10.0 s: 2 al calls, 1 alSourcePlay" ), 1 );
+
+    /* a thread that made al calls ends: its number, count and last call */
+    {
+        pthread_t th;
+
+        test_log_clear();
+        CHECK_INT( pthread_create( &th, NULL, one_call_thread, NULL ), 0 );
+        pthread_join( th, NULL );
+        CHECK_INT( test_log_count( "ended after 1 al calls; its last: alSourcef(0x5, 0x100a) -> 0" ), 1 );
+    }
 
     return test_report( "test_openal" );
 }

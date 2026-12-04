@@ -147,6 +147,10 @@ const char *w32ios_style_event( uint32_t old_style, uint32_t new_style );
  * is the calling thread's desktop (or message) window is the desktop either way. The server
  * makes the desktop window for whichever process's thread asks first, and that process has no
  * client object for it. */
+/* A window size larger than the virtual monitor: wider or taller by more than a frame's worth
+ * (64 pixels), as a size scaled by the device's display scale would be. */
+int w32ios_larger_than_monitor( int w, int h, int mon_w, int mon_h );
+
 enum w32ios_winptr { W32IOS_WINPTR_NONE, W32IOS_WINPTR_OBJECT, W32IOS_WINPTR_OTHER, W32IOS_WINPTR_DESKTOP };
 enum w32ios_winptr w32ios_win_ptr_kind( enum w32ios_winptr found, int is_desktop );
 

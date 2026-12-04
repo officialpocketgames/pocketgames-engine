@@ -937,6 +937,18 @@ static void test_desktop_win_ptr( void )
     CHECK( !w32ios_first_show_due( 1, w32ios_first_show_qualifies( 1, shown, 0, 0, 650, 500 ), 0 ) );
 }
 
+/* which window sizes the size log reports */
+static void test_large_size( void )
+{
+    CHECK( w32ios_larger_than_monitor( 3840, 2160, 1280, 720 ) );   /* three times: the display scale */
+    CHECK( w32ios_larger_than_monitor( 1920, 1080, 1280, 720 ) );
+    CHECK( w32ios_larger_than_monitor( 1280, 2160, 1280, 720 ) );   /* taller only */
+    CHECK( !w32ios_larger_than_monitor( 1292, 732, 1280, 720 ) );   /* a frame around the screen */
+    CHECK( !w32ios_larger_than_monitor( 1344, 784, 1280, 720 ) );   /* the 64-pixel allowance */
+    CHECK( w32ios_larger_than_monitor( 1345, 720, 1280, 720 ) );
+    CHECK( !w32ios_larger_than_monitor( 640, 480, 1280, 720 ) );
+}
+
 static void test_pp_table( void )
 {
     static struct w32ios_pp_table table;
@@ -1316,6 +1328,7 @@ int main( void )
     test_frame_visibility();
     test_order_update();
     test_desktop_win_ptr();
+    test_large_size();
     test_client_procs();
     test_builtin_action();
     test_ceiling();

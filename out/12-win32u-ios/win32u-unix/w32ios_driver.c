@@ -541,6 +541,43 @@ static void report_toplevel_order( HWND gone )
         log_order( take.desktop, take.windows, take.left_out, take.n );
 }
 
+/* ---------------------------------------------------------------- sizes larger than the monitor */
+
+#define LARGE_SIZES_MAX 50   /* logged per program */
+
+static __thread const char *size_api;   /* the API this thread is in, for the log */
+
+const char *w32ios_size_api_set( const char *api )
+{
+    const char *old = size_api;
+
+    size_api = api;
+    return old;
+}
+
+/* Logs a window size larger than the virtual monitor: a window whose size a program keeps (in its
+ * settings, for example) should never be the device's pixel size. what/by name the size and who
+ * set or answered it. */
+static void log_large_size( HWND hwnd, const char *what, int w, int h, const char *by )
+{
+    struct w32ios_size mon = w32ios_display_current();
+
+    if (!w32ios_larger_than_monitor( w, h, mon.w, mon.h )) return;
+    if (InterlockedIncrement( &w32ios_proc_current()->large_sizes ) > LARGE_SIZES_MAX) return;
+    w32ios_log( "window %p pid %u thread %04x: %s %dx%d is larger than the virtual monitor %dx%d (%s)",
+                hwnd, (unsigned int)GetCurrentProcessId(), (unsigned int)GetCurrentThreadId(), what, w, h,
+                mon.w, mon.h, by );
+}
+
+void w32ios_size_answer( HWND hwnd, const char *api, const RECT *rect )
+{
+    char by[64];
+
+    if (!rect) return;
+    snprintf( by, sizeof(by), "answered by %s", api );
+    log_large_size( hwnd, "rectangle", rect->right - rect->left, rect->bottom - rect->top, by );
+}
+
 /* a top-level window's show, hide, state or z-order change, the first WINDOW_EVENTS_MAX per program */
 static void log_window_event( HWND hwnd, const char *what )
 {
@@ -582,6 +619,17 @@ static void ios_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint,
     BOOL visible = w32ios_frame_visible( !!(swp_flags & SWP_HIDEWINDOW), get_window_long( hwnd, GWL_STYLE ),
                                          IsRectEmpty( vis ) );
     BOOL toplevel = is_toplevel( hwnd );
+
+    /* a size larger than the virtual monitor, and who set it */
+    if (toplevel && !(swp_flags & SWP_NOSIZE))
+    {
+        char by[96];
+        snprintf( by, sizeof(by), "set by %s, swp %#x", size_api ? size_api : "another thread, its creation or win32u",
+                  swp_flags );
+        log_large_size( hwnd, "window", new_rects->window.right - new_rects->window.left,
+                        new_rects->window.bottom - new_rects->window.top, by );
+        log_large_size( hwnd, "client", client->right - client->left, client->bottom - client->top, by );
+    }
 
     if (pgios_window_frame && (w32ios_desktop_mode() || toplevel))
         pgios_window_frame( hwnd, vis->left, vis->top, vis->right - vis->left, vis->bottom - vis->top, visible,
@@ -809,8 +857,18 @@ static void ios_DestroyWindow( HWND hwnd )
 
 static UINT ios_ShowWindow( HWND hwnd, INT cmd, RECT *rect, UINT swp )
 {
-    if (pgios_pShowWindow) return pgios_pShowWindow( hwnd, cmd, rect, swp );
-    return ~0u;   /* upstream's default */
+    RECT before = *rect;
+    UINT ret;
+
+    if (!pgios_pShowWindow) return ~0u;   /* upstream's default */
+    ret = pgios_pShowWindow( hwnd, cmd, rect, swp );
+    if (!EqualRect( &before, rect ))   /* the app changed a maximized or minimized rectangle */
+    {
+        char by[64];
+        snprintf( by, sizeof(by), "ShowWindow(%d) rectangle from the app", cmd );
+        log_large_size( hwnd, "window", rect->right - rect->left, rect->bottom - rect->top, by );
+    }
+    return ret;
 }
 
 static BOOL ios_ProcessEvents( DWORD mask )
