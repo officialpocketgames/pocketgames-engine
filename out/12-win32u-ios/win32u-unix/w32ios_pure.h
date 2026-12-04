@@ -142,6 +142,14 @@ int w32ios_frame_visible( int hiding, uint32_t style, int rect_empty );
  * SetWindowPos: "shown", "hidden", "minimized", "restored", or NULL for none of these. */
 const char *w32ios_style_event( uint32_t old_style, uint32_t new_style );
 
+/* get_win_ptr's answer: the handle lookup found the caller's own client object, nothing (the
+ * entry is the caller's but has no client object), or another process's window; a window that
+ * is the calling thread's desktop (or message) window is the desktop either way. The server
+ * makes the desktop window for whichever process's thread asks first, and that process has no
+ * client object for it. */
+enum w32ios_winptr { W32IOS_WINPTR_NONE, W32IOS_WINPTR_OBJECT, W32IOS_WINPTR_OTHER, W32IOS_WINPTR_DESKTOP };
+enum w32ios_winptr w32ios_win_ptr_kind( enum w32ios_winptr found, int is_desktop );
+
 /* The list reported to the bridge, taken and reported under one lock so that a list taken
  * earlier (on another thread) is never reported after a newer one. */
 #define W32IOS_ORDER_MAX 256

@@ -8404,7 +8404,7 @@ static BOOL steer_eligible( struct ios_proc *proc, void *base, ULONG type, BOOL 
 
 static BOOL ios_vm_steer_refused( void *base, SIZE_T size, ULONG type, BOOL plain )
 {
-    static int enabled = -1;   /* PG_VM_STEER, read once */
+    static int enabled = -1;   /* PG_VM_STEER=1, read once; off by default since test build 116 */
     struct ios_proc *proc = ios_proc_current();
     struct ios_vm_scan scan;
     struct ios_steer steer;

@@ -468,14 +468,16 @@ static void test_steer(void)
         CHECK( steer_reserve( &s, &free_bytes, later[i], 1, 1, &steered ) == 0 && !steered );
     CHECK( free_bytes == TENTH_GB(162) );
 
-    /* PG_VM_STEER=0: the 32 GB retry is granted as before */
+    /* switched off (the default since test build 116): the 32 GB retry is granted as before */
     memset( &s, 0, sizeof(s) );
     free_bytes = TENTH_GB(627);
     steer_reserve( &s, &free_bytes, 16 * GB1, 1, 0, &steered );
     steer_reserve( &s, &free_bytes, 64 * GB1, 1, 0, &steered );
     CHECK( steer_reserve( &s, &free_bytes, 32 * GB1, 1, 0, &steered ) == 0 && !steered );
-    CHECK( ios_steer_enabled( NULL ) && ios_steer_enabled( "1" ) && ios_steer_enabled( "" ) );
-    CHECK( !ios_steer_enabled( "0" ) && ios_steer_enabled( "00" ) && ios_steer_enabled( "0 " ) );
+    /* only PG_VM_STEER=1 turns it on */
+    CHECK( ios_steer_enabled( "1" ) );
+    CHECK( !ios_steer_enabled( NULL ) && !ios_steer_enabled( "" ) && !ios_steer_enabled( "0" ) );
+    CHECK( !ios_steer_enabled( "11" ) && !ios_steer_enabled( "1 " ) && !ios_steer_enabled( "yes" ) );
 
     /* the chain goes on while each half takes more than half of what is free */
     memset( &s, 0, sizeof(s) );

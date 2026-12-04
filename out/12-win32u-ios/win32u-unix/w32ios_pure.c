@@ -262,6 +262,12 @@ const char *w32ios_style_event( uint32_t old_style, uint32_t new_style )
     return NULL;
 }
 
+enum w32ios_winptr w32ios_win_ptr_kind( enum w32ios_winptr found, int is_desktop )
+{
+    if ((found == W32IOS_WINPTR_NONE || found == W32IOS_WINPTR_OTHER) && is_desktop) return W32IOS_WINPTR_DESKTOP;
+    return found;
+}
+
 int w32ios_order_update( struct w32ios_order_state *st, int (*take)( void *ctx, uintptr_t *out, int max ),
                          void (*report)( void *ctx, const uintptr_t *list, int n ), void *ctx )
 {

@@ -1,0 +1,23 @@
+Spec 12 (relayed after test build 116): in the process whose handle entry owns the desktop window
+(the one whose thread first asked the server for it), get_win_ptr returned NULL for its own
+desktop: there is no client object for it. It is WND_DESKTOP there too, as in every other
+process. Line numbers are those after the patches up to S12R9-17-screen-log.patch.
+
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -481,6 +481,15 @@
+     {
+         if (is_desktop_window( hwnd )) win = WND_DESKTOP;
+     }
++#ifdef WINE_IOS
++    /* MYIOSDECK (spec 12): the server made the desktop window for the thread that first asked for
++     * it, so its handle entry names that process, which has no client object for it (no explorer
++     * ever creates one). Without this, that process alone took its own desktop for an invalid
++     * window. get_user_handle_ptr has released user_lock when it returns NULL. */
++    else if (w32ios_win_ptr_kind( win ? W32IOS_WINPTR_OBJECT : W32IOS_WINPTR_NONE,
++                                  !win && is_desktop_window( hwnd ) ) == W32IOS_WINPTR_DESKTOP)
++        win = WND_DESKTOP;
++#endif
+     return win;
+ }
+ 

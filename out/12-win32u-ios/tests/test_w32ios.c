@@ -874,6 +874,69 @@ static void test_order_update( void )
     CHECK( increasing );
 }
 
+/* the desktop window in the process its handle entry names, and what that changes there */
+struct launcher_model { int frame_visible, in_order; uint32_t style; };
+
+/* pWindowPosChanged: the style is already stored */
+static void lm_pos_changed( struct launcher_model *m, int hiding )
+{
+    m->frame_visible = w32ios_frame_visible( hiding, m->style, 0 );
+    m->in_order = !w32ios_order_left_out( 0, m->style );
+}
+
+/* pSetWindowStyle from a style-only change */
+static void lm_style_changed( struct launcher_model *m, uint32_t old_style )
+{
+    if (!w32ios_style_event( old_style, m->style )) return;
+    m->frame_visible = w32ios_frame_visible( 0, m->style, 0 );
+    m->in_order = !w32ios_order_left_out( 0, m->style );
+}
+
+static void test_desktop_win_ptr( void )
+{
+    const uint32_t shown = 0x10CF0000, hidden = 0x00CF0000;
+    struct launcher_model m = { 0, 0, hidden };
+    unsigned char eligible[2];
+    uintptr_t windows[2] = { 0x1007e, 0x2009a }, out[2];
+    uint32_t styles[2];
+
+    /* the rule */
+    CHECK_EQ( w32ios_win_ptr_kind( W32IOS_WINPTR_NONE, 1 ), W32IOS_WINPTR_DESKTOP );   /* its own desktop */
+    CHECK_EQ( w32ios_win_ptr_kind( W32IOS_WINPTR_NONE, 0 ), W32IOS_WINPTR_NONE );      /* any other handle */
+    CHECK_EQ( w32ios_win_ptr_kind( W32IOS_WINPTR_OTHER, 1 ), W32IOS_WINPTR_DESKTOP );  /* upstream's case */
+    CHECK_EQ( w32ios_win_ptr_kind( W32IOS_WINPTR_OTHER, 0 ), W32IOS_WINPTR_OTHER );
+    CHECK_EQ( w32ios_win_ptr_kind( W32IOS_WINPTR_OBJECT, 0 ), W32IOS_WINPTR_OBJECT );
+
+    /* the launcher's window, now shown and hidden through SetWindowPos, while a style-only
+     * change may also arrive: every hide report leaves the frame hidden, in either order */
+    m.style = shown;  lm_pos_changed( &m, 0 );
+    CHECK( m.frame_visible && m.in_order );
+    m.style = hidden; lm_pos_changed( &m, 1 );            /* SWP_HIDEWINDOW */
+    CHECK( !m.frame_visible && !m.in_order );
+    lm_style_changed( &m, hidden );                        /* a late style report with no change: nothing */
+    CHECK( !m.frame_visible && !m.in_order );
+    lm_style_changed( &m, shown );                         /* a style report of the same hide */
+    CHECK( !m.frame_visible && !m.in_order );
+    m.style = shown;  lm_style_changed( &m, hidden );      /* the other order: shown by style ... */
+    m.style = hidden; lm_style_changed( &m, shown );       /* ... hidden by style ... */
+    lm_pos_changed( &m, 1 );                               /* ... and the SetWindowPos of the same hide */
+    CHECK( !m.frame_visible && !m.in_order );
+
+    /* a z-order move of the hidden launcher (pWindowPosChanged without SWP_NOZORDER) doesn't put
+     * it back: the list from the server leaves it out by its style */
+    lm_pos_changed( &m, 0 );
+    CHECK( !m.frame_visible );
+    styles[0] = m.style; styles[1] = shown;               /* the launcher above the game in z-order */
+    eligible[0] = !w32ios_order_left_out( 0, styles[0] );
+    eligible[1] = !w32ios_order_left_out( 0, styles[1] );
+    CHECK_EQ( w32ios_order_build( windows, eligible, 2, out, 2 ), 1 );
+    CHECK_EQ( out[0], 0x2009a );
+
+    /* foreground: shown again while the game holds it, the launcher's window doesn't take it
+     * (item 15 only takes an absent foreground) */
+    CHECK( !w32ios_first_show_due( 1, w32ios_first_show_qualifies( 1, shown, 0, 0, 650, 500 ), 0 ) );
+}
+
 static void test_pp_table( void )
 {
     static struct w32ios_pp_table table;
@@ -1252,6 +1315,7 @@ int main( void )
     test_toplevel_order_two_processes();
     test_frame_visibility();
     test_order_update();
+    test_desktop_win_ptr();
     test_client_procs();
     test_builtin_action();
     test_ceiling();

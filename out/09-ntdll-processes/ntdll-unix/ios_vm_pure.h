@@ -172,8 +172,10 @@ char *ios_query_line( char *buf, size_t len, unsigned int process, int kind, con
  *
  * "eligible": a reservation the steer may look at: no address, no zero_bits or address
  * requirements, from a 64-bit process (never WoW64). ios_steer_refuse: whether to refuse this
- * one (enabled: PG_VM_STEER isn't "0"). ios_steer_note: after the call (or the refusal), with
- * its status. ios_steer_enabled: the switch from PG_VM_STEER's value (NULL: unset). */
+ * one (enabled: PG_VM_STEER is "1"). ios_steer_note: after the call (or the refusal), with its
+ * status. ios_steer_enabled: the switch from PG_VM_STEER's value (NULL: unset): off unless it
+ * is exactly "1" (test build 116: a program that halves only once treats a refused half as
+ * fatal). */
 #define IOS_STEER_MIN       0x200000000ull   /* 8 GB */
 #define IOS_STATUS_NO_MEMORY 0xc0000017u
 struct ios_steer

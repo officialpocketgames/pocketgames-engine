@@ -437,7 +437,8 @@ char *ios_query_line( char *buf, size_t len, unsigned int process, int kind, con
 
 int ios_steer_enabled( const char *value )
 {
-    return !value || strcmp( value, "0" );
+    /* off by default since test build 116 (spec 09 item 17): only PG_VM_STEER=1 turns it on */
+    return value && !strcmp( value, "1" );
 }
 
 int ios_steer_refuse( const struct ios_steer *steer, int enabled, int eligible, uint64_t size,
