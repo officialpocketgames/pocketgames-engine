@@ -5,6 +5,7 @@
 // Changed for MYIOSDECK (spec 07): see out/05-dxmt-ios/CHANGES.md, section "spec 07".
 // Changed for MYIOSDECK (spec 33): the ios_wow_native build; see out/05-dxmt-ios/CHANGES.md, section "spec 33".
 // Changed for MYIOSDECK (spec 05 item 90): the rings' names in the memory ledger.
+// Changed for MYIOSDECK (spec 07 clarification 16): bump-luminance textures converted on upload.
 #include "d3d9_device.hpp"
 #ifdef DXMT_IOS_WOW_NATIVE
 #include "d3d9_native_focus.hpp" // MYIOSDECK spec 33
@@ -24,6 +25,7 @@
 #include "d3d9_vertex_input.hpp" // MYIOSDECK spec 07 clarification 6
 #include "d3d9_frame_trace.hpp"  // MYIOSDECK spec 07 clarification 9
 #include "d3d9_caps_log.hpp"     // MYIOSDECK spec 07 clarification 14
+#include "d3d9_bump_luminance.hpp" // MYIOSDECK spec 07 clarification 16
 #include "d3d9_interface.hpp"
 #include "d3d9_matrix.hpp"
 #include "d3d9_point_size.hpp"
@@ -1428,6 +1430,45 @@ MTLD3D9Device::stageTextureUpload(
   // refreshSignaledAndTrimRings advances it.
   uint64_t coherent_id = m_cachedSignaled.load(std::memory_order_acquire);
 
+  /* MYIOSDECK spec 07 clarification 16: a bump-luminance texture (L6V5U5, X8L8V8U8) is
+     RGBA16Snorm on the GPU. Convert the program's texels straight into the staging memory at
+     the physical format's tight pitch, as the BC decode below does; origin and size stay in
+     texels. */
+  if (const auto bump = static_cast<d9bump::Kind>(dst_alloc->uploadConversion());
+      bump != d9bump::Kind::None && !is_compressed) {
+    const uint32_t w = static_cast<uint32_t>(size.width);
+    const uint32_t h = static_cast<uint32_t>(size.height);
+    const uint32_t phys_pitch = w * d9bump::kTexelBytes;
+    const uint32_t phys_image = phys_pitch * h;
+    const size_t phys_total = static_cast<size_t>(phys_image) * depth;
+    auto phys_span = tryRingAllocate(m_uploadRing, m_currentCmdSeq, coherent_id, phys_total, 16);
+    if (!phys_span)
+      return;
+    if (!d9bump::ConvertRegion(bump, src, src_pitch, src_slice, phys_span.host, phys_pitch, w, h, depth)) {
+      static std::atomic<bool> warned{false};
+      if (!warned.exchange(true))
+        Logger::err(str::format(
+            "[d3d9] bump-luminance upload refused: ", w, "x", h, ", pitch ", src_pitch, " for ",
+            d9bump::FormatName(bump)
+        ));
+      return;
+    }
+    m_uploadPressure.noteStaged(phys_total);
+    PendingBlitOp op;
+    op.kind = PendingBlitOp::Kind::BufferToTexture;
+    op.dst_tex = dst_alloc;
+    op.dst_mip = mip_level;
+    op.dst_slice = slice;
+    op.dst_origin = origin;
+    op.size = size;
+    op.buf_src_handle = phys_span.handle;
+    op.buf_src_offset = phys_span.offset;
+    op.tex_src_pitch = phys_pitch;
+    op.tex_bytes_per_image = phys_image;
+    QueueBlitOp(std::move(op));
+    return;
+  }
+
   /* ---- MYIOSDECK spec 07 C1 (MIT): BC texture on a GPU without BC. The
      Metal texture holds the physical (uncompressed) format, so decode the
      blocks straight into the staging memory at the physical format's tight
@@ -1542,7 +1583,8 @@ MTLD3D9Device::readbackSurfaceMirror(MTLD3D9Surface *surface) {
   auto pool = WMT::MakeAutoreleasePool();
   // MYIOSDECK spec 07 C1: the GPU copy of an emulated BC texture holds decoded
   // texels, so the mirror (the only copy of the blocks) is never read back.
-  if (isEmulatedBCTexture(surface->dxmtTexture()))
+  // Clarification 16: nor that of a texture whose uploads are converted.
+  if (mirrorIsOnlyCopy(surface->dxmtTexture()))
     return;
   const D3DSURFACE_DESC &desc = surface->desc();
   // 3Dc reads back through the real BC geometry into the fiction mirror's
@@ -1647,8 +1689,8 @@ MTLD3D9Device::readbackSurfaceMirrors(MTLD3D9Surface *const *surfaces, size_t co
   sizes.reserve(count);
   for (size_t i = 0; i < count; ++i) {
     MTLD3D9Surface *surface = surfaces[i];
-    if (surface == nullptr || isEmulatedBCTexture(surface->dxmtTexture()))
-      continue; // C1: never read back
+    if (surface == nullptr || mirrorIsOnlyCopy(surface->dxmtTexture()))
+      continue; // C1, clarification 16: never read back
     const D3DSURFACE_DESC &desc = surface->desc();
     const uint32_t pitch =
         Is3DcFormat(desc.Format) ? D3DFormatMetalTransferPitch(desc.Format, desc.Width) : surface->pitch();
@@ -1763,6 +1805,25 @@ MTLD3D9Device::commitForUploadPressure() {
 }
 
 /* ---- end of spec 07 Part C ---------------------------------------------- */
+
+/* MYIOSDECK spec 07 clarification 16: the bump-luminance formats (d3d9_bump_luminance.hpp) */
+bool
+MTLD3D9Device::mirrorIsOnlyCopy(const Rc<dxmt::Texture> &texture) const {
+  return isEmulatedBCTexture(texture) || (texture != nullptr && texture->uploadConversion() != 0);
+}
+
+void
+MTLD3D9Device::noteBumpLuminanceTexture(
+    dxmt::Texture *texture, D3DFORMAT format, uint32_t width, uint32_t height, uint32_t levels, bool cube
+) {
+  const d9bump::Kind kind = d9bump::KindOf(uint32_t(format));
+  if (kind == d9bump::Kind::None || texture == nullptr)
+    return;
+  texture->setUploadConversion(uint32_t(kind));
+  static d9bump::CreatedOnce created;
+  if (created.first(kind))
+    Logger::info(d9bump::CreatedLine(kind, width, height, levels, cube));
+}
 
 // MYIOSDECK spec 07 clarification 3: AddRef is ComObject's; the override only
 // gives the call statistics an entry to count.
@@ -3247,6 +3308,7 @@ MTLD3D9Device::CreateTexture(
   // boundaries. bufferPitch stays 0: the MTLD3D9Texture ctor reads it as the
   // signal that level 0 does not alias a caller-owned page.
   Rc<dxmt::Texture> dxmt_texture = new dxmt::Texture(info, m_metalDevice);
+  noteBumpLuminanceTexture(dxmt_texture.ptr(), Format, Width, Height, app_levels, false); // spec 07 cl. 16
   uint32_t backingPitch = 0;
   {
     dxmt::Flags<dxmt::TextureAllocationFlag> alloc_flags;
@@ -3563,6 +3625,7 @@ MTLD3D9Device::CreateCubeTexture(
   // non-Type2D so the buffer-backed shape doesn't apply here.
   // Pool -> flags mirrors CreateTexture above.
   Rc<dxmt::Texture> dxmt_texture = new dxmt::Texture(info, m_metalDevice);
+  noteBumpLuminanceTexture(dxmt_texture.ptr(), Format, EdgeLength, EdgeLength, app_levels, true); // spec 07 cl. 16
   dxmt::Flags<dxmt::TextureAllocationFlag> alloc_flags;
   if (Pool == D3DPOOL_DEFAULT)
     alloc_flags.set(dxmt::TextureAllocationFlag::CpuInvisible);
@@ -5913,6 +5976,8 @@ MTLD3D9Device::CreateOffscreenPlainSurface(
 
   if (Pool == D3DPOOL_DEFAULT) {
     dxmt_texture = new dxmt::Texture(info, m_metalDevice);
+    // MYIOSDECK spec 07 clarification 16: not offered as a surface, but a blind create converts too
+    noteBumpLuminanceTexture(dxmt_texture.ptr(), Format, Width, Height, 1, false);
     dxmt::Flags<dxmt::TextureAllocationFlag> alloc_flags;
     alloc_flags.set(dxmt::TextureAllocationFlag::CpuInvisible);
     auto allocation = dxmt_texture->allocate(alloc_flags);

@@ -320,7 +320,8 @@ MTLD3D9Texture::dropMirror() {
       return;
   // MYIOSDECK spec 07 C1: an emulated BC texture's mirror is the only copy of
   // its blocks (the GPU holds decoded texels), so it is never evicted.
-  if (m_device->isEmulatedBCTexture(m_dxmtTexture))
+  // Clarification 16: nor that of a texture whose uploads are converted.
+  if (m_device->mirrorIsOnlyCopy(m_dxmtTexture))
     return;
   // MYIOSDECK spec 07 C15: a small mirror stays (rebuilding it waits for the
   // GPU) while the module-wide budget allows.

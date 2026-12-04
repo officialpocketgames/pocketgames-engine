@@ -5,6 +5,7 @@
 // two view accessors; clarification 71: the discard marks). Upstream: DXMT a3a6e8f, MIT.
 // Changed for MYIOSDECK (spec 05 item 90: releasedByProgram; the depth rename pool bounded).
 // Changed for MYIOSDECK (spec 05 item 91: machPort is the share-table key on iOS; import's found).
+// Changed for MYIOSDECK (spec 07 clarification 16: a frontend's upload conversion kept per texture).
 #include "Metal.hpp"
 #include "dxmt_deptrack.hpp"
 #include "dxmt_residency.hpp"
@@ -259,6 +260,18 @@ public:
     return viewDescriptors_[view].firstArraySlice;
   }
 
+  /* MYIOSDECK spec 07 clarification 16: how a frontend converts the texels it uploads into this
+     texture, set once at creation (0: none; the Direct3D 9 frontend's d9bump::Kind) */
+  uint32_t
+  uploadConversion() const {
+    return upload_conversion_;
+  }
+
+  void
+  setUploadConversion(uint32_t conversion) {
+    upload_conversion_ = conversion;
+  }
+
   /* ---- spec 07: LGPL-2.1-or-later block, from dxmt-d3d9 v0.4-d3d9 (e8dd4c6)
      dxmt_texture.hpp ---- */
   unsigned
@@ -370,6 +383,7 @@ private:
   WMTTextureInfo info_;
   unsigned bytes_per_image_ = 0;
   unsigned bytes_per_row_ = 0;
+  uint32_t upload_conversion_ = 0; // MYIOSDECK spec 07 clarification 16
 
   Rc<TextureAllocation> current_;
   uint32_t version_ = 0;

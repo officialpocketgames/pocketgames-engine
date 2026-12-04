@@ -159,6 +159,8 @@ $cxx $flags $native_flags -I"$src/d3d9" -I"$src/airconv" -o "$build/test_d3d9_fr
   "$here/test_d3d9_frame_trace.cpp"
 # Spec 07 clarification 11: the capability answers, the first caps, the shaders created.
 $cxx $flags $native_flags -I"$src/d3d9" -o "$build/test_d3d9_caps_log" "$here/test_d3d9_caps_log.cpp"
+# Spec 07 clarification 16: L6V5U5 and X8L8V8U8 converted to RGBA16Snorm, every texel.
+$cxx $flags $native_flags -I"$src/d3d9" -o "$build/test_d3d9_bump_luminance" "$here/test_d3d9_bump_luminance.cpp"
 # Spec 05 round 18: a polled Direct3D 11 query parks (items 80-83).
 $cxx $flags -pthread -I"$src/dxmt" -I"$src/util" -I"$src/d3d11" -o "$build/test_d3d11_query_park" \
   "$here/test_d3d11_query_park.cpp"
@@ -204,6 +206,7 @@ status=0
 "$build/test_d3d9_vertex_input" || status=1
 "$build/test_d3d9_frame_trace" || status=1
 "$build/test_d3d9_caps_log" || status=1
+"$build/test_d3d9_bump_luminance" || status=1
 "$build/test_d3d9_call_stats" || status=1
 "$build/test_log_cap" || status=1
 "$build/test_d3d9_call_list" || status=1

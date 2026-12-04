@@ -2214,6 +2214,14 @@ public:
     return m_bcEmulated;
   }
   bool isEmulatedBCTexture(const Rc<dxmt::Texture> &texture) const;
+  // Spec 07 clarification 16: true when the GPU copy isn't in the program's layout (an emulated
+  // BC texture, or one whose uploads are converted: the bump-luminance formats). The mirror is
+  // then the only copy of the program's texels: never read back, never evicted.
+  bool mirrorIsOnlyCopy(const Rc<dxmt::Texture> &texture) const;
+  // Spec 07 clarification 16: a texture made in a bump-luminance format (L6V5U5, X8L8V8U8)
+  // converts every upload; the first of each format is logged.
+  void noteBumpLuminanceTexture(dxmt::Texture *texture, D3DFORMAT format, uint32_t width, uint32_t height,
+                                uint32_t levels, bool cube);
   // C3: at a safe boundary, commit if the bytes staged for uploads since the
   // last commit reached DXMT_D9_UPLOAD_COMMIT_MB.
   void commitForUploadPressure();

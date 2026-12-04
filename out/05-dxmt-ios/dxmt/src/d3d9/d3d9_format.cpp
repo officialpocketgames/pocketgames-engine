@@ -106,6 +106,13 @@ D3DFormatToMetal(D3DFORMAT format, D3D9FormatUsage usage) {
     // VK_FORMAT_R16G16B16A16_SNORM; wined3d supports it. Sampler-only in every
     // reference (never a render target).
     return usage == D3D9FormatUsage::DepthStencil ? WMTPixelFormatInvalid : WMTPixelFormatRGBA16Snorm;
+  /* MYIOSDECK spec 07 clarification 16: the bump-map formats with luminance (signed U and V,
+     unsigned L), which Metal has no format for, as (U, V, L, 1) in RGBA16Snorm, converted on
+     every upload (d3d9_bump_luminance.hpp). Texture and cube texture only: never a render target
+     or depth, and not a volume (IsVolumeTextureFormat). */
+  case D3DFMT_L6V5U5:
+  case D3DFMT_X8L8V8U8:
+    return usage == D3D9FormatUsage::SampleableTexture ? WMTPixelFormatRGBA16Snorm : WMTPixelFormatInvalid;
 
   // FP16 / FP32 colour. Common for HDR-class RTs and shader scratch
   // surfaces. Reject if asked for as a depth alias.
@@ -215,6 +222,7 @@ D3DFormatBytesPerPixel(D3DFORMAT format) {
   case D3DFMT_A8L8:
   case D3DFMT_L16:
   case D3DFMT_V8U8:
+  case D3DFMT_L6V5U5: // MYIOSDECK spec 07 clarification 16: the program's layout, not the GPU's
   case D3DFMT_R16F:
   case D3DFMT_D16:
   case D3DFMT_D16_LOCKABLE:
@@ -250,6 +258,7 @@ D3DFormatBytesPerPixel(D3DFORMAT format) {
   case D3DFMT_A2B10G10R10:
   case D3DFMT_V16U16:
   case D3DFMT_Q8W8V8U8:
+  case D3DFMT_X8L8V8U8: // MYIOSDECK spec 07 clarification 16: the program's layout, not the GPU's
   case D3DFMT_G16R16:
   case D3DFMT_G16R16F:
   case D3DFMT_R32F:
@@ -463,6 +472,9 @@ IsVolumeTextureFormat(D3DFORMAT format) {
   // format for TEXTURE_3D).
   if (IsDepthStencilFormat(format) || IsCompressedFormat(format) || Is3DcFormat(format) ||
       IsScratchableUnsupportedFormat(format))
+    return false;
+  // MYIOSDECK spec 07 clarification 16: the bump-luminance formats are 2D and cube only
+  if (format == D3DFMT_L6V5U5 || format == D3DFMT_X8L8V8U8)
     return false;
   return D3DFormatToMetal(format, D3D9FormatUsage::SampleableTexture) != WMTPixelFormatInvalid;
 }

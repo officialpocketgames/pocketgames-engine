@@ -9,10 +9,13 @@
 // first GetDeviceCaps are logged.
 // Changed for MYIOSDECK (spec 07 clarification 14): every CheckDeviceFormat answer once, the
 // multisample answers by format, and the depth formats offered as the identity's card would.
+// Changed for MYIOSDECK (spec 07 clarification 16): L6V5U5 and X8L8V8U8 offered as texture and
+// cube texture.
 #include "d3d9_interface.hpp"
 
 #include "Metal.hpp"
 #include "d3d9_adapter_identity.hpp" // MYIOSDECK spec 07 clarification 8
+#include "d3d9_bump_luminance.hpp"   // MYIOSDECK spec 07 clarification 16
 #include "d3d9_caps_log.hpp"         // MYIOSDECK spec 07 clarification 11
 #include "d3d9_device.hpp"
 #include "d3d9_format.hpp"
@@ -586,7 +589,10 @@ MTLD3D9Interface::CheckDeviceFormat(
     // depth texture, so advertise them texturable here too (not only via the
     // DEPTHSTENCIL probe above), keeping CheckDeviceFormat consistent with the
     // create path.
-    if (!isSamplable2D(CheckFormat) && !isDSFormat(CheckFormat, vendor))
+    // MYIOSDECK spec 07 clarification 16: and the bump-map formats with luminance, texture and
+    // cube only (converted on upload, d3d9_bump_luminance.hpp), as a GeForce 8 driver offers them.
+    if (!isSamplable2D(CheckFormat) && !isDSFormat(CheckFormat, vendor) &&
+        !d9bump::IsBumpLuminanceFormat(uint32_t(CheckFormat)))
       return D3DERR_NOTAVAILABLE;
     // Hardware mip generation renders each level down, so it needs a colour-
     // renderable format. dxmt ties autogen-capability to RT-capability: a

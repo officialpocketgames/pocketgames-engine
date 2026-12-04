@@ -209,8 +209,9 @@ MTLD3D9CubeTexture::dropMirror() {
     if (level->locked())
       return;
   // MYIOSDECK spec 07 C1: an emulated BC texture's mirror is the only copy of
-  // its blocks, so it is never evicted.
-  if (m_device->isEmulatedBCTexture(m_texture))
+  // its blocks, so it is never evicted. Clarification 16: nor that of a
+  // texture whose uploads are converted.
+  if (m_device->mirrorIsOnlyCopy(m_texture))
     return;
   // MYIOSDECK spec 07 C15: a small mirror stays while the module-wide budget
   // allows.
