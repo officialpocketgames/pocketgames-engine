@@ -574,6 +574,8 @@ static volatile int32_t eax_set_lines, eax_get_lines;
 /* what the EAX call on this thread found, for its log line (eax_call) */
 static __thread uint8_t tls_eax_effect[16];   /* the effect loaded in the slot */
 static __thread int tls_eax_effect_known, tls_eax_translated;
+static __thread uint32_t tls_after_eax;       /* the EAX call whose following alGetError is logged */
+static volatile int32_t eax_error_lines;
 
 /* EAXSet/EAXGet with the value translated between the program's Windows layout and our OpenAL
  * Soft's (eax_abi.h): a value with a long or unsigned long goes through a zeroed buffer of
@@ -633,7 +635,9 @@ static void log_eax( uint32_t func, const uint64_t *a, uint64_t ret )
     const uint8_t *g = A_P(0);
     char guid[48];
     int array_value = 0;
+    char words[120];
 
+    tls_after_eax = func;   /* the program's next alGetError is logged (log_after_eax) */
     if (__atomic_fetch_add( func == OAF_EAXSet ? &eax_set_lines : &eax_get_lines, 1, __ATOMIC_RELAXED ) >=
         OA_EAX_LINES)
         return;
@@ -656,10 +660,35 @@ static void log_eax( uint32_t func, const uint64_t *a, uint64_t ret )
                       array_value ? "elements of " : "", eax_layout_size( layout, 0 ), eax_layout_size( layout, 1 ),
                       tls_eax_translated ? " (translated)" : "" );
         else snprintf( sizes, sizeof(sizes), "; value size not known here" );
-        iom_log( LOG_PREFIX, "%s(%s%s%s, property %#x, source %u, size %u) -> %#x%s", oa_info[func].name,
+        /* what EAXGet handed the program: its buffer as 32-bit words (up to 8) */
+        words[0] = 0;
+        if (func == OAF_EAXGet && !ret && A_P(3))
+        {
+            const uint8_t *v = A_P(3);
+            size_t len = 0, k, n = A_U(4) / 4 < 8 ? A_U(4) / 4 : 8;
+
+            len = (size_t)snprintf( words, sizeof(words), "; got" );
+            for (k = 0; k < n; k++)
+            {
+                uint32_t w;
+                memcpy( &w, v + 4 * k, 4 );
+                len += (size_t)snprintf( words + len, sizeof(words) - len, " %#x", w );
+            }
+        }
+        iom_log( LOG_PREFIX, "%s(%s%s%s, property %#x, source %u, size %u) -> %#x%s%s", oa_info[func].name,
                  set.name ? set.name : guid, effect_name ? " with " : "", effect_name ? effect_name : "",
-                 (unsigned int)A_U(1), (unsigned int)A_U(2), (unsigned int)A_U(4), (unsigned int)ret, sizes );
+                 (unsigned int)A_U(1), (unsigned int)A_U(2), (unsigned int)A_U(4), (unsigned int)ret, words, sizes );
     }
+}
+
+/* the program's next alGetError after an EAX call (the first 32), whatever it answers */
+static void log_after_eax( ALenum e )
+{
+    uint32_t func = tls_after_eax;
+
+    tls_after_eax = 0;
+    if (!func || __atomic_fetch_add( &eax_error_lines, 1, __ATOMIC_RELAXED ) >= OA_EAX_LINES) return;
+    iom_log( LOG_PREFIX, "alGetError after %s -> %#x", oa_info[func].name, (unsigned int)e );
 }
 
 /* alGetString's AL_VENDOR, AL_VERSION, AL_RENDERER and AL_EXTENSIONS answers, once per context
@@ -763,10 +792,95 @@ static void log_alc_integer( const uint64_t *a )
     size_t len = 0;
 
     if (!v || n <= 0) return;
+    /* one value, except the attribute list: a program may pass a byte count as the size (the
+     * first device log showed "ALC_MAJOR_VERSION -> 1 0 65538 ..."), and only the first is an answer */
+    if (A_I(1) != 0x1003 /* ALC_ALL_ATTRIBUTES */) n = 1;
     for (i = 0; i < n && i < 12 && len < sizeof(answer) - 16; i++)
         len += (size_t)snprintf( answer + len, sizeof(answer) - len, "%s%d", i ? " " : "", (int)v[i] );
     if (n > 12) snprintf( answer + len, sizeof(answer) - len, " ..." );
     log_query( OAF_alcGetIntegerv, alc_param_name( A_I(1), name, sizeof(name) ), answer );
+}
+
+/* ---------------------------------------------------------------- device report 2026-12-04 */
+
+/* What a program did before it closed a device: the last 16 al* calls (any thread) and how many
+ * of each function since the last alcOpenDevice, logged at the first 8 alcCloseDevice calls. A
+ * program that probes OpenAL and then drops it shows here what it checked last. */
+#define OA_RECENT 16
+#define OA_CLOSE_DUMPS 8
+static struct { uint32_t func; uint64_t a0, a1, ret; int has_out; uint32_t out; } recent[OA_RECENT];
+static volatile uint32_t recent_next;
+static volatile uint32_t func_counts[OAF_COUNT];
+static int close_dumps;   /* lock held */
+
+static void record_al_call( uint32_t func, const uint64_t *a, uint64_t ret )
+{
+    uint32_t i = __atomic_fetch_add( &recent_next, 1, __ATOMIC_RELAXED ) % OA_RECENT;
+
+    recent[i].func = func;
+    recent[i].a0 = a[0];
+    recent[i].a1 = a[1];
+    recent[i].ret = ret;
+    /* an alGet* call: the first word it wrote through its last pointer argument (the answer the
+     * program read), e.g. a source state or a buffer property */
+    recent[i].has_out = 0;
+    if (!strncmp( oa_info[func].name, "alGet", 5 ) && !(oa_info[func].flags & OA_STR) && oa_info[func].ptrmask)
+    {
+        unsigned int k = 31 - (unsigned int)__builtin_clz( oa_info[func].ptrmask );
+        const void *p = (const void *)(uintptr_t)a[k];
+
+        if (p)
+        {
+            memcpy( &recent[i].out, p, 4 );
+            recent[i].has_out = 1;
+        }
+    }
+    __atomic_add_fetch( &func_counts[func], 1, __ATOMIC_RELAXED );
+}
+
+/* at alcCloseDevice (lock held) */
+static void dump_before_close( uint32_t device )
+{
+    char line[900];   /* a log line holds 1024 bytes: the 16 calls go in two lines of 8 */
+    size_t len = 0;
+    uint32_t end = __atomic_load_n( &recent_next, __ATOMIC_RELAXED ), first, k, i, best, taken[OAF_COUNT / 32 + 1];
+    unsigned int shown, part;
+
+    if (close_dumps >= OA_CLOSE_DUMPS) return;
+    close_dumps++;
+    first = end > OA_RECENT ? end - OA_RECENT : 0;
+    if (first == end) iom_log( LOG_PREFIX, "before alcCloseDevice(%#x), the last al calls: none", device );
+    for (part = 0; first + part * 8 < end; part++)
+    {
+        len = 0;
+        for (k = first + part * 8; k < end && k < first + part * 8 + 8 && len < sizeof(line) - 128; k++)
+        {
+            i = k % OA_RECENT;
+            len += (size_t)snprintf( line + len, sizeof(line) - len, "%s%s(%#llx, %#llx) -> %#llx",
+                                     k > first + part * 8 ? "; " : "", oa_info[recent[i].func].name,
+                                     (unsigned long long)recent[i].a0, (unsigned long long)recent[i].a1,
+                                     (unsigned long long)recent[i].ret );
+            if (recent[i].has_out)
+                len += (size_t)snprintf( line + len, sizeof(line) - len, " [%#x]", recent[i].out );
+        }
+        iom_log( LOG_PREFIX, "before alcCloseDevice(%#x), the last al calls (%u): %s", device, part + 1, line );
+    }
+    len = 0;
+
+    /* the 12 most frequent since the device opened */
+    memset( taken, 0, sizeof(taken) );
+    len = 0;
+    for (shown = 0; shown < 12; shown++)
+    {
+        uint32_t most = 0;
+        best = OAF_COUNT;
+        for (i = 0; i < OAF_COUNT; i++)
+            if (!(taken[i / 32] & (1u << (i % 32))) && func_counts[i] > most) { most = func_counts[i]; best = i; }
+        if (best == OAF_COUNT) break;
+        taken[best / 32] |= 1u << (best % 32);
+        len += (size_t)snprintf( line + len, sizeof(line) - len, "%s%s %u", shown ? ", " : "", oa_info[best].name, most );
+    }
+    iom_log( LOG_PREFIX, "al calls since the device opened, by function: %s", len ? line : "none" );
 }
 
 /* the al* calls and alSourcePlay(v) of the last 10 s, while there are any */
@@ -813,10 +927,12 @@ static uint64_t alc_call( uint32_t func, const uint64_t *a, const void *peb )
         if (app_inactive) api->alcDevicePauseSOFT( dev );
         log_device_open( peb, dev );
         handle_get( id, H_DEVICE )->al_at_open = __atomic_load_n( &al_total, __ATOMIC_RELAXED );
+        memset( (void *)func_counts, 0, sizeof(func_counts) );   /* device report 2026-12-04: counts since this open */
         return id;
     case OAF_alcCloseDevice:
         if (!(h = handle_get( (uint32_t)a[0], H_DEVICE ))) return api->alcCloseDevice( NULL );
         closed_al_calls = __atomic_load_n( &al_total, __ATOMIC_RELAXED ) - h->al_at_open;   /* for the log */
+        dump_before_close( (uint32_t)a[0] );   /* device report 2026-12-04 */
         if (!api->alcCloseDevice( h->host )) return ALC_FALSE;   /* contexts left */
         h->kind = H_FREE;
         return ALC_TRUE;
@@ -986,6 +1102,7 @@ static uint64_t al_call( uint32_t func, const uint64_t *a )
     {
         ALenum e = api->alGetError();
         if (e) log_al_error( e );
+        if (tls_after_eax) log_after_eax( e );
         return (uint64_t)(uint32_t)e;
     }
     case OAF_alIsExtensionPresent:
@@ -1120,6 +1237,7 @@ static oa_status openal_call( struct openal32_call_params *params, int wow64 )
         apply_context( peb );
         params->ret = al_call( func, a );
         count_al_call( func );
+        record_al_call( func, a, params->ret );   /* device report 2026-12-04 */
         if (func == OAF_alIsExtensionPresent) log_query( func, A_P(0), params->ret ? "1" : "0" );
         else if (func == OAF_alGetString) log_al_string( a, params->ret );   /* round 6 item 12 */
         else if (func == OAF_EAXSet || func == OAF_EAXGet) log_eax( func, a, params->ret );

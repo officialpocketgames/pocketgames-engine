@@ -147,6 +147,7 @@ static void f_alBufferData( ALuint id, ALenum format, const ALvoid *data, ALsize
 }
 static void f_alSourcefv( ALuint id, ALenum p, const ALfloat *v ) { memcpy( source_v, v, sizeof(source_v) ); ctx_at_call = thread_ctx; }
 static void f_alSourcef( ALuint id, ALenum p, ALfloat v ) { source_v[0] = v; ctx_at_call = thread_ctx; }
+static void f_alGetSourcei( ALuint id, ALenum p, ALint *v ) { *v = 0x1012; /* AL_PLAYING */ }
 
 static struct oa_api fake =
 {
@@ -156,7 +157,7 @@ static struct oa_api fake =
     .alcGetIntegerv = f_alcGetIntegerv, .alcIsExtensionPresent = f_alcIsExtensionPresent,
     .alcDevicePauseSOFT = f_alcDevicePauseSOFT, .alcDeviceResumeSOFT = f_alcDeviceResumeSOFT,
     .alGetString = f_alGetString, .alBufferData = f_alBufferData, .alSourcefv = f_alSourcefv,
-    .alSourcef = f_alSourcef,
+    .alSourcef = f_alSourcef, .alGetSourcei = f_alGetSourcei,
     .alcGetError = f_alcGetError, .alGetError = f_alGetError, .alIsExtensionPresent = f_alIsExtensionPresent,
     .alSourcePlay = f_alSourcePlay, .alGetProcAddress = f_alGetProcAddress,
     .alGenSources = f_alGenSources, .alGenBuffers = f_alGenBuffers,
@@ -477,6 +478,14 @@ int main( void )
             CHECK_INT( C64( EAXGet, P(src5), 1, 7, P(buf), 96 ), 0 );
             CHECK_INT( eax_size, 128 );
             CHECK( buf[76] == 0xaa );
+            /* what EAXGet handed back, as words (lDirect -1000 first) */
+            CHECK_INT( test_log_count( "[openal] EAXGet(EAXPROPERTYID_EAX50_Source, property 0x1, source 7, size 76) -> 0; "
+                                       "got 0xfffffc18 " ), 1 );
+            /* the program's next alGetError after an EAX call, even 0 */
+            C64( alGetError, 0, 0, 0, 0, 0 );
+            CHECK_INT( test_log_count( "[openal] alGetError after EAXGet -> 0" ), 1 );
+            C64( alGetError, 0, 0, 0, 0, 0 );
+            CHECK_INT( test_log_count( "[openal] alGetError after" ), 1 );   /* only the first after */
         }
         CHECK_INT( proc_lookups, 4 );
         CHECK_INT( test_log_count( "[openal] EAX " ), 1 );
@@ -519,10 +528,21 @@ int main( void )
         C64( alGenSources, 3, P(ids), 0, 0, 0 );
         C64( alGenBuffers, 0, P(ids), 0, 0, 0 );
         C64( alSourcef, 10, 0x100a, f32bits( 1.0f ), 0, 0 );
+        C64( alGetSourcei, 10, 0x1010, P(v), 0, 0 );   /* AL_SOURCE_STATE: the answer is in the dump */
         CHECK_INT( test_log_count( "[openal] alGenSources(3) -> 10 11 12" ), 1 );
         CHECK_INT( test_log_count( "[openal] alGenBuffers(0) -> nothing" ), 1 );
         CHECK_INT( C64( alcCloseDevice, d, 0, 0, 0, 0 ), ALC_TRUE );
-        CHECK_INT( test_log_count( ", 3 al calls since it opened" ), 1 );
+        CHECK_INT( test_log_count( ", 4 al calls since it opened" ), 1 );
+        CHECK_INT( test_log_count( "alGetSourcei(0xa, 0x1010) -> 0 [0x1012]" ), 1 );
+        /* device report 2026-12-04: what the program did last, and how often, before it closed */
+        CHECK_INT( test_log_count( "[openal] before alcCloseDevice(0x" ), 2 );   /* 16 calls, 8 a line */
+        CHECK_INT( test_log_count( "the last al calls (1): " ), 1 );
+        CHECK_INT( test_log_count( "the last al calls (2): " ), 1 );
+        CHECK_INT( test_log_count( "alGenSources(0x3, 0x" ), 1 );
+        CHECK_INT( test_log_count( "; alSourcef(0xa, 0x100a) -> 0" ), 1 );
+        CHECK_INT( test_log_count( "[openal] al calls since the device opened, by function: " ), 1 );
+        CHECK_INT( test_log_count( "alGenSources 1" ), 1 );
+        CHECK_INT( test_log_count( "alSourcef 1" ), 1 );
     }
 
     /* round 6 item 9, the call log. Device and context calls, with result and ALC error; an
