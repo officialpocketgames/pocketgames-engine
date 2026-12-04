@@ -19,7 +19,7 @@ CC=${CC:-cc}
 $CC -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -O1 -g \
     -I"$SRC" -I"$INTERFACES" \
     "$HERE/test_w32ios.c" "$SRC/w32ios_pure.c" "$SRC/w32ios_kmt_pure.c" \
-    -o "$OUT"
+    -pthread -o "$OUT"
 if "$OUT"; then status=0; else status=$?; fi
 rm -f "$OUT"
 [ $status -eq 0 ] || exit $status
@@ -33,7 +33,7 @@ rm -f "$OUT.s17"
 
 # spec 22 Part T (Part E): the client-object ownership rule over a fake shared table
 $CC -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -O1 -g -I"$SRC" -I"$INTERFACES" \
-    "$HERE/test_w32ios_s22.c" "$SRC/w32ios_pure.c" -o "$OUT.s22"
+    "$HERE/test_w32ios_s22.c" "$SRC/w32ios_pure.c" -pthread -o "$OUT.s22"
 if "$OUT.s22"; then status=0; else status=$?; fi
 rm -f "$OUT.s22"
 [ $status -eq 0 ] || exit $status
@@ -41,7 +41,7 @@ rm -f "$OUT.s22"
 # spec 34 Part M2 (Part D): Vulkan's switch, the window's Metal layer through a fake app table and
 # its headless fallbacks, the suboptimal rule, the LUID, D3DKMT, the owners of a process
 $CC -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -O1 -g -I"$SRC" -I"$INTERFACES" \
-    "$HERE/test_w32ios_vk.c" "$SRC/w32ios_vk_pure.c" "$SRC/w32ios_pure.c" -o "$OUT.vk"
+    "$HERE/test_w32ios_vk.c" "$SRC/w32ios_vk_pure.c" "$SRC/w32ios_pure.c" -pthread -o "$OUT.vk"
 if "$OUT.vk"; then status=0; else status=$?; fi
 rm -f "$OUT.vk"
 [ $status -eq 0 ] || exit $status

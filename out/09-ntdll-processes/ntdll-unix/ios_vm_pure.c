@@ -433,6 +433,41 @@ char *ios_query_line( char *buf, size_t len, unsigned int process, int kind, con
     return buf;
 }
 
+/* ---------- spec 09 item 17 ---------- */
+
+int ios_steer_enabled( const char *value )
+{
+    return !value || strcmp( value, "0" );
+}
+
+int ios_steer_refuse( const struct ios_steer *steer, int enabled, int eligible, uint64_t size,
+                      uint64_t free_bytes )
+{
+    if (!enabled || !eligible || size < IOS_STEER_MIN) return 0;
+    if (!steer->expect || size != steer->expect) return 0;
+    return size > free_bytes / 2;
+}
+
+void ios_steer_note( struct ios_steer *steer, int eligible, int reserve, uint64_t size, uint32_t status )
+{
+    if (!reserve) return;   /* a commit, a reset...: not a reservation, the chain stays */
+    if (eligible && status == IOS_STATUS_NO_MEMORY && size >= IOS_STEER_MIN) steer->expect = size / 2;
+    else steer->expect = 0;
+}
+
+char *ios_steer_line( char *buf, size_t len, uint64_t size, uint64_t free_bytes, uint64_t largest )
+{
+    unsigned long long free_gb, largest_gb;
+    unsigned int free_tenth, largest_tenth;
+
+    if (!len) return buf;
+    gb( free_bytes, &free_gb, &free_tenth );
+    gb( largest, &largest_gb, &largest_tenth );
+    snprintf( buf, len, "[vm] reserve %#llx refused so the program retries smaller (free %llu.%u GB, largest "
+              "%llu.%u GB)", (unsigned long long)size, free_gb, free_tenth, largest_gb, largest_tenth );
+    return buf;
+}
+
 /* the export directory of a mapped PE image: 1 with its RVA and size */
 static int pe_exports( const unsigned char *base, size_t size, uint32_t *exp_rva, uint32_t *exp_size )
 {

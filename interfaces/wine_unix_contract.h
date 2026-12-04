@@ -288,6 +288,9 @@ struct pgios_address_space {
  *   PG_QUIET=1             turn off the unix side's heavy diagnostics
  *   PG_OBJ_NAMES=1         test builds: log named-object opens that fail and named creates
  *                          (first 32 per process); off when unset, whatever PG_QUIET says
+ *   PG_VM_STEER=0          turn off spec 09 item 17's halving steer (a halved retry of a refused
+ *                          large reservation refused too when it would take most of what is
+ *                          free); on when unset or any other value
  *   PG_INITIAL_CWD         the program's working folder as a Windows path ending in '\'
  *   PG_DOCS_DIR            the app's Documents directory
  *   PG_CA_BUNDLE           path of a PEM file of trusted root certificates

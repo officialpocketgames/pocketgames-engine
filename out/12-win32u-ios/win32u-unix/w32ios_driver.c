@@ -462,12 +462,9 @@ static BOOL ios_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surfac
 
 /* ---------------------------------------------------------------- top-level z-order for the bridge */
 
-#define ORDER_MAX 256
 #define WINDOW_EVENTS_MAX 200   /* logged per program */
 
-static pthread_mutex_t order_lock = PTHREAD_MUTEX_INITIALIZER;
-static uintptr_t order_last[ORDER_MAX];
-static int order_last_count = -1;   /* nothing reported yet */
+static struct w32ios_order_state order_state = { PTHREAD_MUTEX_INITIALIZER, { 0 }, -1 };
 
 /* Logs a list sent to the bridge: the caller's desktop window and every window the server lists
  * on it, with its process and why it was left out (the first WINDOW_EVENTS_MAX lines per program). */
@@ -490,45 +487,58 @@ static void log_order( HWND desktop, const uintptr_t *windows, const char *const
                 n ? buffer : "no windows" );
 }
 
-/* Tells the bridge the top-level windows it gets frames for (visible, not minimized), topmost
- * first, when that list changed. The list is the server's: the children of the caller's desktop
- * window in z-order, every process's, with each one's style asked from the server (another
- * process's window has no client object here). All pseudo-processes share this one win32u, so
- * the last list is app-wide. gone: a window being destroyed, left out. Runs on the Wine thread
- * with no win32u lock held; the hook is called under order_lock so two threads' lists reach the
- * bridge in the order they were taken. */
-static void report_toplevel_order( HWND gone )
+struct order_take
 {
-    uintptr_t windows[ORDER_MAX], now[ORDER_MAX];
-    const char *left_out[ORDER_MAX];
-    unsigned char eligible[ORDER_MAX];
-    HWND hwnds[ORDER_MAX], *list, desktop;
-    int n = 0, count, i;
+    HWND        gone, desktop;
+    uintptr_t   windows[W32IOS_ORDER_MAX];   /* every child the server listed */
+    const char *left_out[W32IOS_ORDER_MAX];
+    int         n;
+};
 
-    if (!pgios_toplevel_order) return;
-    desktop = NtUserGetDesktopWindow();
-    if (!(list = list_window_children( desktop ))) return;
-    for (n = 0; list[n] && n < ORDER_MAX; n++)
+/* the server's list: the children of the caller's desktop window in z-order, every process's,
+ * each one's style asked from the server (another process's window has no client object here) */
+static int order_take( void *ctx, uintptr_t *out, int max )
+{
+    struct order_take *take = ctx;
+    unsigned char eligible[W32IOS_ORDER_MAX];
+    HWND *list;
+
+    take->desktop = NtUserGetDesktopWindow();
+    if (!(list = list_window_children( take->desktop ))) return -1;
+    for (take->n = 0; list[take->n] && take->n < W32IOS_ORDER_MAX; take->n++)
     {
-        windows[n] = (uintptr_t)list[n];
-        left_out[n] = w32ios_order_left_out( list[n] == gone, get_window_long( list[n], GWL_STYLE ) );
-        eligible[n] = !left_out[n];
+        HWND hwnd = list[take->n];
+
+        take->windows[take->n] = (uintptr_t)hwnd;
+        take->left_out[take->n] = w32ios_order_left_out( hwnd == take->gone, get_window_long( hwnd, GWL_STYLE ) );
+        eligible[take->n] = !take->left_out[take->n];
     }
     free( list );
-    count = w32ios_order_build( windows, eligible, n, now, ORDER_MAX );
+    return w32ios_order_build( take->windows, eligible, take->n, out, max );
+}
 
-    pthread_mutex_lock( &order_lock );
-    if (w32ios_order_changed( order_last, order_last_count, now, count ))
-    {
-        memcpy( order_last, now, count * sizeof(now[0]) );
-        order_last_count = count;
-        for (i = 0; i < count; i++) hwnds[i] = (HWND)now[i];
-        pgios_toplevel_order( hwnds, count );
-        pthread_mutex_unlock( &order_lock );
-        log_order( desktop, windows, left_out, n );
-        return;
-    }
-    pthread_mutex_unlock( &order_lock );
+static void order_report( void *ctx, const uintptr_t *list, int n )
+{
+    HWND hwnds[W32IOS_ORDER_MAX];
+    int i;
+
+    (void)ctx;
+    for (i = 0; i < n; i++) hwnds[i] = (HWND)list[i];
+    pgios_toplevel_order( hwnds, n );
+}
+
+/* Tells the bridge the top-level windows it gets frames for (visible, not minimized), topmost
+ * first, when that list changed. All pseudo-processes share this one win32u, so the last list is
+ * app-wide. gone: a window being destroyed, left out. Runs on the Wine thread with no win32u lock
+ * held. The list is taken and reported under one lock (w32ios_order_update), so a list taken
+ * earlier on another thread can't reach the bridge after a newer one. */
+static void report_toplevel_order( HWND gone )
+{
+    struct order_take take = { .gone = gone };
+
+    if (!pgios_toplevel_order) return;
+    if (w32ios_order_update( &order_state, order_take, order_report, &take ))
+        log_order( take.desktop, take.windows, take.left_out, take.n );
 }
 
 /* a top-level window's show, hide, state or z-order change, the first WINDOW_EVENTS_MAX per program */
@@ -567,7 +577,10 @@ static void ios_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint,
                                   const struct window_rects *new_rects, struct window_surface *surface )
 {
     const RECT *vis = &new_rects->visible, *client = &new_rects->client;
-    BOOL visible = !(swp_flags & SWP_HIDEWINDOW) && !IsRectEmpty( vis );
+    /* apply_window_pos stored the server's new style before this call: a window created hidden,
+     * or positioned without SWP_SHOWWINDOW, isn't visible however large its rectangle */
+    BOOL visible = w32ios_frame_visible( !!(swp_flags & SWP_HIDEWINDOW), get_window_long( hwnd, GWL_STYLE ),
+                                         IsRectEmpty( vis ) );
     BOOL toplevel = is_toplevel( hwnd );
 
     if (pgios_window_frame && (w32ios_desktop_mode() || toplevel))
@@ -757,10 +770,35 @@ static void ios_SetParent( HWND hwnd, HWND parent, HWND old_parent )
     report_toplevel( hwnd );
 }
 
+/* A window shown, hidden, minimized or restored by its style alone: show_window only toggles
+ * WS_VISIBLE when it finds the parent not visible, and SetWindowLong(GWL_STYLE) can do the same.
+ * No pWindowPosChanged follows, so the bridge gets the frame here, its visibility from the new
+ * style (already stored when this is called), and the order is reported again. The log line says
+ * whether the parent (the desktop for a top-level window) counted as visible at that moment. */
 static void ios_SetWindowStyle( HWND hwnd, INT offset, STYLESTRUCT *style )
 {
-    if (offset == GWL_STYLE && w32ios_style_changes_parenting( style->styleOld, style->styleNew ))
-        report_toplevel( hwnd );
+    struct window_rects rects;
+    const char *event;
+    char what[96];
+    HWND parent;
+
+    if (offset != GWL_STYLE) return;
+    if (w32ios_style_changes_parenting( style->styleOld, style->styleNew )) report_toplevel( hwnd );
+    if (!(event = w32ios_style_event( style->styleOld, style->styleNew ))) return;
+    if (!w32ios_desktop_mode() && !is_toplevel( hwnd )) return;
+
+    if (pgios_window_frame && get_window_rects( hwnd, COORDS_PARENT, &rects, 0 ))
+        pgios_window_frame( hwnd, rects.visible.left, rects.visible.top, rects.visible.right - rects.visible.left,
+                             rects.visible.bottom - rects.visible.top,
+                             w32ios_frame_visible( FALSE, style->styleNew, IsRectEmpty( &rects.visible ) ),
+                             rects.client.left, rects.client.top, rects.client.right - rects.client.left,
+                             rects.client.bottom - rects.client.top );
+
+    parent = NtUserGetAncestor( hwnd, GA_PARENT );
+    snprintf( what, sizeof(what), "%s (style; parent %p %s)", event, parent,
+              parent && is_window_visible( parent ) ? "visible" : "not visible" );
+    log_window_event( hwnd, what );
+    report_toplevel_order( 0 );
 }
 
 static void ios_DestroyWindow( HWND hwnd )

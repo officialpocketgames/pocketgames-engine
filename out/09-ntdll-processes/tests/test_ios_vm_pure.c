@@ -417,6 +417,123 @@ static void test_host_format(void)
     CHECK( !strcmp( ios_kr_name( 8 ), "KERN_NO_ACCESS" ) && ios_kr_name( 7 ) == NULL );
 }
 
+/* ---------- spec 09 item 17: the halving steer ---------- */
+
+#define TENTH_GB(n) ((uint64_t)(n) * (1ull << 30) / 10)
+
+/* one reservation as the wrappers make it: the steer first, then an allocator that grants what
+ * fits in the free bytes; *steered says the steer refused it */
+static uint32_t steer_reserve( struct ios_steer *s, uint64_t *free_bytes, uint64_t size, int eligible,
+                               int enabled, int *steered )
+{
+    uint32_t status;
+
+    *steered = ios_steer_refuse( s, enabled, eligible, size, *free_bytes );
+    if (*steered) status = IOS_STATUS_NO_MEMORY;
+    else if (size <= *free_bytes)
+    {
+        *free_bytes -= size;
+        status = 0;
+    }
+    else status = IOS_STATUS_NO_MEMORY;
+    ios_steer_note( s, eligible, 1, size, status );
+    return status;
+}
+
+static void test_steer(void)
+{
+    static const uint64_t later[] = { TENTH_GB(5), GB1, GB1, 4 * GB1, 4 * GB1, 4 * GB1 };
+    struct ios_steer s;
+    uint64_t free_bytes;
+    unsigned int i;
+    int steered;
+    char line[200];
+
+    /* test build 115: 62.7 GB free; 16 GB ok, 64 GB fails, the 32 GB retry is refused (it would
+     * take more than half of the 46.7 GB left), the 16 GB retry is granted, and the 14.5 GB the
+     * program reserves later fits */
+    memset( &s, 0, sizeof(s) );
+    free_bytes = TENTH_GB(627);
+    CHECK( steer_reserve( &s, &free_bytes, 16 * GB1, 1, 1, &steered ) == 0 && !steered );
+    CHECK( steer_reserve( &s, &free_bytes, 64 * GB1, 1, 1, &steered ) == IOS_STATUS_NO_MEMORY && !steered );
+    CHECK( s.expect == 32 * GB1 );
+    /* virtual.c's pre-check before walking the host map: with 0 free bytes only the chain decides */
+    CHECK( ios_steer_refuse( &s, 1, 1, 32 * GB1, 0 ) && !ios_steer_refuse( &s, 1, 1, 16 * GB1, 0 ) );
+    CHECK( !ios_steer_refuse( &s, 0, 1, 32 * GB1, 0 ) && !ios_steer_refuse( &s, 1, 0, 32 * GB1, 0 ) );
+    CHECK( steer_reserve( &s, &free_bytes, 32 * GB1, 1, 1, &steered ) == IOS_STATUS_NO_MEMORY && steered );
+    CHECK( free_bytes == TENTH_GB(467) && s.expect == 16 * GB1 );
+    CHECK( steer_reserve( &s, &free_bytes, 16 * GB1, 1, 1, &steered ) == 0 && !steered );
+    CHECK( s.expect == 0 );
+    for (i = 0; i < sizeof(later) / sizeof(later[0]); i++)
+        CHECK( steer_reserve( &s, &free_bytes, later[i], 1, 1, &steered ) == 0 && !steered );
+    CHECK( free_bytes == TENTH_GB(162) );
+
+    /* PG_VM_STEER=0: the 32 GB retry is granted as before */
+    memset( &s, 0, sizeof(s) );
+    free_bytes = TENTH_GB(627);
+    steer_reserve( &s, &free_bytes, 16 * GB1, 1, 0, &steered );
+    steer_reserve( &s, &free_bytes, 64 * GB1, 1, 0, &steered );
+    CHECK( steer_reserve( &s, &free_bytes, 32 * GB1, 1, 0, &steered ) == 0 && !steered );
+    CHECK( ios_steer_enabled( NULL ) && ios_steer_enabled( "1" ) && ios_steer_enabled( "" ) );
+    CHECK( !ios_steer_enabled( "0" ) && ios_steer_enabled( "00" ) && ios_steer_enabled( "0 " ) );
+
+    /* the chain goes on while each half takes more than half of what is free */
+    memset( &s, 0, sizeof(s) );
+    free_bytes = 30 * GB1;
+    CHECK( steer_reserve( &s, &free_bytes, 64 * GB1, 1, 1, &steered ) && !steered );
+    CHECK( steer_reserve( &s, &free_bytes, 32 * GB1, 1, 1, &steered ) && steered );    /* 32 > 15 */
+    CHECK( steer_reserve( &s, &free_bytes, 16 * GB1, 1, 1, &steered ) && steered );    /* 16 > 15 */
+    CHECK( steer_reserve( &s, &free_bytes, 8 * GB1, 1, 1, &steered ) == 0 && !steered );
+    CHECK( free_bytes == 22 * GB1 );
+
+    /* never under 8 GB: 12 GB fails, 6 GB is not refused; 16 GB fails, 8 GB may be */
+    memset( &s, 0, sizeof(s) );
+    free_bytes = 10 * GB1;
+    steer_reserve( &s, &free_bytes, 12 * GB1, 1, 1, &steered );
+    CHECK( s.expect == 6 * GB1 );
+    CHECK( steer_reserve( &s, &free_bytes, 6 * GB1, 1, 1, &steered ) == 0 && !steered );
+    free_bytes = 10 * GB1;
+    steer_reserve( &s, &free_bytes, 16 * GB1, 1, 1, &steered );
+    CHECK( steer_reserve( &s, &free_bytes, 8 * GB1, 1, 1, &steered ) && steered );      /* 8 > 5 */
+    free_bytes = 20 * GB1;
+    s.expect = 8 * GB1;
+    CHECK( steer_reserve( &s, &free_bytes, 8 * GB1, 1, 1, &steered ) == 0 && !steered );  /* 8 = 10 */
+
+    /* not eligible (an address, zero_bits, WoW64): never refused, and it ends the chain; nor
+     * does a failure of it start one */
+    memset( &s, 0, sizeof(s) );
+    free_bytes = 40 * GB1;
+    steer_reserve( &s, &free_bytes, 64 * GB1, 1, 1, &steered );
+    CHECK( steer_reserve( &s, &free_bytes, 32 * GB1, 0, 1, &steered ) == 0 && !steered );
+    CHECK( s.expect == 0 );
+    steer_reserve( &s, &free_bytes, 64 * GB1, 0, 1, &steered );
+    CHECK( s.expect == 0 );
+
+    /* any other reservation in between ends the chain; a call without MEM_RESERVE doesn't */
+    memset( &s, 0, sizeof(s) );
+    free_bytes = 40 * GB1;
+    steer_reserve( &s, &free_bytes, 64 * GB1, 1, 1, &steered );
+    ios_steer_note( &s, 1, 0, 0x10000, 0 );          /* a commit */
+    CHECK( s.expect == 32 * GB1 );
+    steer_reserve( &s, &free_bytes, GB1, 1, 1, &steered );
+    CHECK( s.expect == 0 );
+    CHECK( steer_reserve( &s, &free_bytes, 32 * GB1, 1, 1, &steered ) == 0 && !steered );
+    memset( &s, 0, sizeof(s) );
+    free_bytes = 40 * GB1;
+    steer_reserve( &s, &free_bytes, 64 * GB1, 1, 1, &steered );
+    CHECK( steer_reserve( &s, &free_bytes, 31 * GB1, 1, 1, &steered ) == 0 && !steered );   /* not S/2 */
+    CHECK( s.expect == 0 );
+
+    /* only STATUS_NO_MEMORY starts a chain */
+    memset( &s, 0, sizeof(s) );
+    ios_steer_note( &s, 1, 1, 64 * GB1, 0xc000000d );
+    CHECK( s.expect == 0 );
+
+    /* the line */
+    ios_steer_line( line, sizeof(line), 32 * GB1, TENTH_GB(467), TENTH_GB(459) );
+    CHECK_STR( line, "[vm] reserve 0x800000000 refused so the program retries smaller (free 46.7 GB, largest 45.9 GB)" );
+}
+
 /* ---------- spec 09 item 16: the address space programs are told about ---------- */
 
 static void test_space_queries(void)
@@ -1942,6 +2059,7 @@ int main(void)
     test_host_place();
     test_host_format();
     test_space_queries();
+    test_steer();
     test_pe_nearest_export();
     test_mem_figures();
     test_wow_stack_guard();

@@ -791,6 +791,89 @@ static void test_toplevel_order_two_processes( void )
     CHECK( count == 2 && out[0] == 0x1007e && out[1] == 0x200c4 );
 }
 
+/* frames and style-only changes */
+static void test_frame_visibility( void )
+{
+    const uint32_t shown = 0x10CF0000, hidden = 0x00CF0000, minimized = 0x30CF0000;
+
+    /* a window created hidden (SWP flags without SHOWWINDOW, a 119x34 rectangle) isn't visible */
+    CHECK( !w32ios_frame_visible( 0, hidden, 0 ) );
+    CHECK( w32ios_frame_visible( 0, shown, 0 ) );
+    CHECK( !w32ios_frame_visible( 1, shown, 0 ) );        /* SWP_HIDEWINDOW */
+    CHECK( !w32ios_frame_visible( 0, minimized, 0 ) );
+    CHECK( !w32ios_frame_visible( 0, shown, 1 ) );        /* empty rectangle */
+
+    /* WS_VISIBLE or WS_MINIMIZE toggled by the style alone */
+    CHECK( !strcmp( w32ios_style_event( hidden, shown ), "shown" ) );
+    CHECK( !strcmp( w32ios_style_event( shown, hidden ), "hidden" ) );
+    CHECK( !strcmp( w32ios_style_event( shown, minimized ), "minimized" ) );
+    CHECK( !strcmp( w32ios_style_event( minimized, shown ), "restored" ) );
+    CHECK( !w32ios_style_event( shown, shown | 0x00040000 ) );   /* WS_THICKFRAME only */
+    CHECK( !w32ios_style_event( shown, shown ) );
+}
+
+/* the locked take-and-report step */
+struct order_fake
+{
+    pthread_mutex_t server_lock;
+    uintptr_t generation;      /* the server's list changes every time it's read */
+    uintptr_t reported[4096];
+    int n_reported;
+    int static_list;           /* 1: the same list every time */
+};
+
+static int order_fake_take( void *ctx, uintptr_t *out, int max )
+{
+    struct order_fake *f = ctx;
+
+    (void)max;
+    pthread_mutex_lock( &f->server_lock );
+    out[0] = f->static_list ? 7 : ++f->generation;
+    pthread_mutex_unlock( &f->server_lock );
+    return 1;
+}
+
+static void order_fake_report( void *ctx, const uintptr_t *list, int n )
+{
+    struct order_fake *f = ctx;
+
+    if (n == 1 && f->n_reported < 4096) f->reported[f->n_reported++] = list[0];
+}
+
+static struct w32ios_order_state order_test_state = { PTHREAD_MUTEX_INITIALIZER, { 0 }, -1 };
+static struct order_fake order_fake = { PTHREAD_MUTEX_INITIALIZER, 0, { 0 }, 0, 0 };
+
+static void *order_thread( void *arg )
+{
+    int i;
+
+    (void)arg;
+    for (i = 0; i < 500; i++) w32ios_order_update( &order_test_state, order_fake_take, order_fake_report, &order_fake );
+    return NULL;
+}
+
+static void test_order_update( void )
+{
+    pthread_t threads[4];
+    int i, increasing = 1;
+
+    /* unchanged: one report, then none */
+    order_fake.static_list = 1;
+    CHECK( w32ios_order_update( &order_test_state, order_fake_take, order_fake_report, &order_fake ) );
+    CHECK( !w32ios_order_update( &order_test_state, order_fake_take, order_fake_report, &order_fake ) );
+    CHECK_EQ( order_fake.n_reported, 1 );
+
+    /* four threads, a list that changes at every read: reports arrive in the order taken */
+    order_fake.static_list = 0;
+    order_fake.n_reported = 0;
+    for (i = 0; i < 4; i++) pthread_create( &threads[i], NULL, order_thread, NULL );
+    for (i = 0; i < 4; i++) pthread_join( threads[i], NULL );
+    CHECK_EQ( order_fake.n_reported, 2000 );
+    for (i = 1; i < order_fake.n_reported; i++)
+        if (order_fake.reported[i] <= order_fake.reported[i - 1]) increasing = 0;
+    CHECK( increasing );
+}
+
 static void test_pp_table( void )
 {
     static struct w32ios_pp_table table;
@@ -1167,6 +1250,8 @@ int main( void )
     test_screen_log();
     test_toplevel_order();
     test_toplevel_order_two_processes();
+    test_frame_visibility();
+    test_order_update();
     test_client_procs();
     test_builtin_action();
     test_ceiling();

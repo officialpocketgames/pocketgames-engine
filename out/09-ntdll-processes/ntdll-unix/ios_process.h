@@ -166,6 +166,8 @@ struct ios_proc
     unsigned int               object_lines;  /* "[obj]" lines written (ios_log_named_object) */
     struct ios_query_log       vm_queries;    /* spec 09 item 16: memory queries logged
                                                  (ios_log_vm_query, under its mutex) */
+    struct ios_steer           vm_steer;      /* spec 09 item 17: the halving steer's chain
+                                                 (virtual.c, under steer_mutex) */
 };
 
 /* ---- interfaces/wine_unix_contract.h, the names this library shares with the app ---- */

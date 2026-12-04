@@ -247,6 +247,40 @@ const char *w32ios_order_left_out( int being_destroyed, uint32_t style )
     return NULL;
 }
 
+int w32ios_frame_visible( int hiding, uint32_t style, int rect_empty )
+{
+    return !hiding && (style & 0x10000000u /* WS_VISIBLE */) && !(style & 0x20000000u /* WS_MINIMIZE */) &&
+           !rect_empty;
+}
+
+const char *w32ios_style_event( uint32_t old_style, uint32_t new_style )
+{
+    uint32_t changed = old_style ^ new_style;
+
+    if (changed & 0x20000000u /* WS_MINIMIZE */) return (new_style & 0x20000000u) ? "minimized" : "restored";
+    if (changed & 0x10000000u /* WS_VISIBLE */) return (new_style & 0x10000000u) ? "shown" : "hidden";
+    return NULL;
+}
+
+int w32ios_order_update( struct w32ios_order_state *st, int (*take)( void *ctx, uintptr_t *out, int max ),
+                         void (*report)( void *ctx, const uintptr_t *list, int n ), void *ctx )
+{
+    uintptr_t now[W32IOS_ORDER_MAX];
+    int n, reported = 0;
+
+    pthread_mutex_lock( &st->lock );
+    n = take( ctx, now, W32IOS_ORDER_MAX );
+    if (n >= 0 && w32ios_order_changed( st->last, st->last_n, now, n ))
+    {
+        memcpy( st->last, now, n * sizeof(now[0]) );
+        st->last_n = n;
+        report( ctx, now, n );
+        reported = 1;
+    }
+    pthread_mutex_unlock( &st->lock );
+    return reported;
+}
+
 int w32ios_caps_call( int cap, int *partner, int *is_height )
 {
     static const int pairs[][3] =

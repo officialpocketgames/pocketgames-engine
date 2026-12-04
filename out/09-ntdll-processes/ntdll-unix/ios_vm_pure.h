@@ -160,6 +160,33 @@ int ios_query_log_due( struct ios_query_log *log, int kind, uint64_t caller );
 char *ios_query_line( char *buf, size_t len, unsigned int process, int kind, const uint64_t *values,
                       const char *caller );
 
+/* ---------- spec 09 item 17: the halving steer ----------
+ *
+ * A program that halves a refused reservation and retries (64 GB refused, then 32 GB) can take
+ * most of what is free with the retry and fail later. After a no-address reservation of S >=
+ * IOS_STEER_MIN fails with STATUS_NO_MEMORY, the process's next reservation, when it is a
+ * no-address one of exactly S/2 (at least IOS_STEER_MIN) that would take more than half of the
+ * free host bytes, is refused with STATUS_NO_MEMORY too; a refusal counts as a failure, so S/4
+ * is checked the same way. Any other reservation ends the chain; calls without MEM_RESERVE
+ * don't touch it.
+ *
+ * "eligible": a reservation the steer may look at: no address, no zero_bits or address
+ * requirements, from a 64-bit process (never WoW64). ios_steer_refuse: whether to refuse this
+ * one (enabled: PG_VM_STEER isn't "0"). ios_steer_note: after the call (or the refusal), with
+ * its status. ios_steer_enabled: the switch from PG_VM_STEER's value (NULL: unset). */
+#define IOS_STEER_MIN       0x200000000ull   /* 8 GB */
+#define IOS_STATUS_NO_MEMORY 0xc0000017u
+struct ios_steer
+{
+    uint64_t expect;   /* the size the chain waits for (S/2), 0: none */
+};
+int ios_steer_enabled( const char *value );
+int ios_steer_refuse( const struct ios_steer *steer, int enabled, int eligible, uint64_t size,
+                      uint64_t free_bytes );
+void ios_steer_note( struct ios_steer *steer, int eligible, int reserve, uint64_t size, uint32_t status );
+/* "[vm] reserve <size> refused so the program retries smaller (free <GB> GB, largest <GB> GB)" */
+char *ios_steer_line( char *buf, size_t len, uint64_t size, uint64_t free_bytes, uint64_t largest );
+
 /* the named export of the PE image mapped at image (size bytes) with the highest address at or
  * below rva: 1 with its name (cut to len) and *offset = rva - its address, or 0 (none, or a
  * broken image; everything is bounds-checked; forwarders are left out) */

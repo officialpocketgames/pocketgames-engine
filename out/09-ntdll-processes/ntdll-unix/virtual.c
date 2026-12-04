@@ -330,6 +330,9 @@ static void ios_vm_host_map_boot(void);
 static void ios_vm_log_free_now(void);
 static __thread int ios_last_placement;   /* enum ios_vm_placed: where this thread's last map_view
                                              put a request, for the [vm] reserve line */
+/* spec 09 item 17: the halving steer */
+static BOOL ios_vm_steer_refused( void *base, SIZE_T size, ULONG type, BOOL plain );
+static void ios_vm_steer_note( void *base, SIZE_T size, ULONG type, BOOL plain, NTSTATUS status );
 #endif
 
 static inline BOOL is_beyond_limit( const void *addr, size_t size, const void *limit )
@@ -5927,9 +5930,16 @@ NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR z
     NTSTATUS status;
 
     ios_last_placement = IOS_PLACED_OTHER;   /* item 15: set by this call's map_view */
-    status = nt_allocate_virtual_memory( process, ret, zero_bits, size_ptr, type, protect );
+    /* item 17: a halved retry that would take most of what is free is refused like its parent */
+    if (process == NtCurrentProcess() && ios_vm_steer_refused( base, size, type, !zero_bits ))
+        status = STATUS_NO_MEMORY;
+    else
+        status = nt_allocate_virtual_memory( process, ret, zero_bits, size_ptr, type, protect );
     if (process == NtCurrentProcess())
+    {
+        ios_vm_steer_note( base, size, type, !zero_bits, status );
         ios_log_alloc( base, size, type, protect, zero_bits, FALSE, 0, 0, status, *ret, *size_ptr );
+    }
     return status;
 }
 
@@ -6096,9 +6106,14 @@ NTSTATUS WINAPI NtAllocateVirtualMemoryEx( HANDLE process, PVOID *ret, SIZE_T *s
     NTSTATUS status;
 
     ios_last_placement = IOS_PLACED_OTHER;   /* item 15: set by this call's map_view */
-    status = nt_allocate_virtual_memory_ex( process, ret, size_ptr, type, protect, parameters, count );
+    /* item 17: only a call without extended parameters (no address requirements) is steered */
+    if (process == NtCurrentProcess() && ios_vm_steer_refused( base, size, type, !count ))
+        status = STATUS_NO_MEMORY;
+    else
+        status = nt_allocate_virtual_memory_ex( process, ret, size_ptr, type, protect, parameters, count );
     if (process == NtCurrentProcess())
     {
+        ios_vm_steer_note( base, size, type, !count, status );
         ULONG_PTR low = 0, high = 0, align = 0;
         ULONG attributes = 0;
         USHORT machine = 0;
@@ -8372,6 +8387,55 @@ NTSTATUS ios_vm_address_space( ULONG64 *total, ULONG64 *avail )
     else status = STATUS_NOT_IMPLEMENTED;
     pthread_mutex_unlock( &mutex );
     return status;
+}
+
+/***********************************************************************
+ * Spec 09 item 17: the halving steer (ios_steer_* in ios_vm_pure.c). Called by the
+ * NtAllocateVirtualMemory(Ex) wrappers for the current process only. "plain": no zero_bits and
+ * no extended parameters (address requirements). A refusal returns STATUS_NO_MEMORY without
+ * allocating, as when nothing fits, and counts as a failure for the chain.
+ */
+static pthread_mutex_t steer_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static BOOL steer_eligible( struct ios_proc *proc, void *base, ULONG type, BOOL plain )
+{
+    return proc && !proc->wow_base && !is_wow64() && !base && plain && (type & MEM_RESERVE);
+}
+
+static BOOL ios_vm_steer_refused( void *base, SIZE_T size, ULONG type, BOOL plain )
+{
+    static int enabled = -1;   /* PG_VM_STEER, read once */
+    struct ios_proc *proc = ios_proc_current();
+    struct ios_vm_scan scan;
+    struct ios_steer steer;
+    uint64_t largest = 0;
+    char line[160];
+    unsigned int i;
+
+    if (!steer_eligible( proc, base, type, plain )) return FALSE;
+    if (enabled < 0) enabled = ios_steer_enabled( getenv( "PG_VM_STEER" ));
+    pthread_mutex_lock( &steer_mutex );
+    steer = proc->vm_steer;
+    pthread_mutex_unlock( &steer_mutex );
+    /* the walk only for the size the chain waits for: with 0 free bytes, everything but the free
+     * space decides (free bytes then counted as for item 16) */
+    if (!ios_steer_refuse( &steer, enabled, TRUE, size, 0 )) return FALSE;
+    if (host_scan( NULL, host_page_size, &scan )) return FALSE;
+    if (!ios_steer_refuse( &steer, enabled, TRUE, size, scan.free_total )) return FALSE;
+    for (i = 0; i < scan.free_count; i++)
+        if (scan.free[i].end - scan.free[i].start > largest) largest = scan.free[i].end - scan.free[i].start;
+    ios_log( "%s\n", ios_steer_line( line, sizeof(line), size, scan.free_total, largest ));
+    return TRUE;
+}
+
+static void ios_vm_steer_note( void *base, SIZE_T size, ULONG type, BOOL plain, NTSTATUS status )
+{
+    struct ios_proc *proc = ios_proc_current();
+
+    if (!proc || !(type & MEM_RESERVE)) return;
+    pthread_mutex_lock( &steer_mutex );
+    ios_steer_note( &proc->vm_steer, steer_eligible( proc, base, type, plain ), TRUE, size, status );
+    pthread_mutex_unlock( &steer_mutex );
 }
 
 /* after a failed request of 1 GB or more: the 4 largest free host ranges now */

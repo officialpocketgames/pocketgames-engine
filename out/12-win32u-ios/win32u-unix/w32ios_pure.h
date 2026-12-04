@@ -10,6 +10,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <pthread.h>
 
 /* ===================== Part B: one win32u for every pseudo-process ===================== */
 
@@ -133,6 +134,27 @@ int w32ios_order_changed( const uintptr_t *last, int last_n, const uintptr_t *no
 /* Why a child of the desktop is left out of that list, from the server's style (any process's
  * window): "destroyed", "hidden", "minimized" or "child"; NULL when it's in. */
 const char *w32ios_order_left_out( int being_destroyed, uint32_t style );
+
+/* Whether the bridge's frame for a window is visible: not being hidden, WS_VISIBLE in its
+ * (already updated) style, not minimized, and a visible rectangle that isn't empty. */
+int w32ios_frame_visible( int hiding, uint32_t style, int rect_empty );
+/* A GWL_STYLE change that shows, hides, minimizes or restores a window without a
+ * SetWindowPos: "shown", "hidden", "minimized", "restored", or NULL for none of these. */
+const char *w32ios_style_event( uint32_t old_style, uint32_t new_style );
+
+/* The list reported to the bridge, taken and reported under one lock so that a list taken
+ * earlier (on another thread) is never reported after a newer one. */
+#define W32IOS_ORDER_MAX 256
+struct w32ios_order_state
+{
+    pthread_mutex_t lock;
+    uintptr_t       last[W32IOS_ORDER_MAX];
+    int             last_n;   /* -1: nothing reported yet */
+};
+/* take(ctx, out, max) fills the current list and returns its length; when it differs from the
+ * last one, report(ctx, list, n) is called, both under st->lock. Returns 1 when reported. */
+int w32ios_order_update( struct w32ios_order_state *st, int (*take)( void *ctx, uintptr_t *out, int max ),
+                         void (*report)( void *ctx, const uintptr_t *list, int n ), void *ctx );
 
 /* B1: the allocation ceiling of a thread. A WoW64 thread gets the guest ceiling OR 0x7fffffff;
  * every other thread 0. */
