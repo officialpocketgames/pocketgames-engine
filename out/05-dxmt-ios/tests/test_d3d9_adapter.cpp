@@ -4,7 +4,10 @@
 // Spec 07 clarification 8: the adapter identity Direct3D 9 reports
 // (dxmt/src/d3d9/d3d9_adapter_identity.hpp): the NVIDIA default; PG_D3D9_ADAPTER's
 // <vendor hex>:<device hex>:<description> parsed; `metal`; malformed values ignored with their
-// line; the driver version; the identity line.
+// line; the driver version; the identity line. Spec 07 clarification 17: the driver name,
+// subsystem and revision per identity (NVIDIA default and from PG_D3D9_ADAPTER, ATI, metal,
+// another vendor) in a 32-bit and a 64-bit program; DeclTypes without UDEC3 and DEC3N for NVIDIA
+// only; the line with both.
 
 #include "test_common.hpp"
 
@@ -25,7 +28,8 @@ TestDefault() {
   CHECK_EQ(id.device, 0x0402u);
   CHECK(id.description == "NVIDIA GeForce 8600 GT");
   CHECK(id.source == Source::Default);
-  CHECK(Line(id) == "[d3d9] adapter identity 10de:0402 \"NVIDIA GeForce 8600 GT\" (default)");
+  CHECK(Line(id, true) == "[d3d9] adapter identity 10de:0402 \"NVIDIA GeForce 8600 GT\" (default); driver "
+                          "nvd3dum.dll, subsystem 0x040210DE, revision 0xA1; DeclTypes 0x0000033F (no UDEC3, DEC3N)");
   // 9.18.13.4144: HighPart 0x00090012, LowPart 0x000D1030
   CHECK_EQ(uint64_t(DriverVersionQuad(id)), 0x00090012000D1030ull);
   // an empty value is unset too
@@ -43,14 +47,16 @@ TestEnv() {
   CHECK(id.description == "AMD Radeon HD 6450");
   CHECK(id.source == Source::Env);
   CHECK_EQ(DriverVersionQuad(id), INT64_MAX);
-  CHECK(Line(id) == "[d3d9] adapter identity 1002:6779 \"AMD Radeon HD 6450\" (env)");
+  CHECK(Line(id, true) == "[d3d9] adapter identity 1002:6779 \"AMD Radeon HD 6450\" (env); driver aticfx32.dll, "
+                          "subsystem 0x00000000, revision 0x00; DeclTypes 0x000003FF");
   // 0x prefixes, upper case, short IDs, colons in the description
   id = Choose("0x10DE:0x5e2:NVIDIA: GeForce GTX 260", "Apple GPU", &malformed);
   CHECK(!malformed);
   CHECK_EQ(id.vendor, 0x10DEu);
   CHECK_EQ(id.device, 0x05E2u);
   CHECK(id.description == "NVIDIA: GeForce GTX 260");
-  CHECK(Line(id) == "[d3d9] adapter identity 10de:05e2 \"NVIDIA: GeForce GTX 260\" (env)");
+  CHECK(Line(id, false) == "[d3d9] adapter identity 10de:05e2 \"NVIDIA: GeForce GTX 260\" (env); driver "
+                           "nvd3dumx.dll, subsystem 0x05E210DE, revision 0xA1; DeclTypes 0x0000033F (no UDEC3, DEC3N)");
   // a description longer than the field keeps 511 bytes
   std::string longer = "8086:0046:" + std::string(600, 'x');
   id = Choose(longer.c_str(), "Apple GPU", &malformed);
@@ -68,8 +74,55 @@ TestMetal() {
   CHECK(id.description == "Apple A17 Pro GPU");
   CHECK(id.source == Source::Metal);
   CHECK_EQ(DriverVersionQuad(id), INT64_MAX); // today's newest-driver value
-  CHECK(Line(id) == "[d3d9] adapter identity 106b:0001 \"Apple A17 Pro GPU\" (metal)");
+  CHECK(Line(id, true) == "[d3d9] adapter identity 106b:0001 \"Apple A17 Pro GPU\" (metal); driver DXMT (Metal), "
+                          "subsystem 0x00000000, revision 0x00; DeclTypes 0x000003FF");
   CHECK(Choose("METAL", "Apple GPU", &malformed).source == Source::Metal);
+}
+
+/* Spec 07 clarification 17: the driver fields and DeclTypes per identity and bitness */
+void
+TestDriverIdentity() {
+  bool malformed = false;
+  const Identity nvidia = Choose(nullptr, "Apple GPU", &malformed);
+  DriverIdentity d = DriverIdentityOf(nvidia, true);
+  CHECK(std::string(d.driver) == "nvd3dum.dll");
+  CHECK_EQ(d.subsys, 0x040210DEu); // an NVIDIA board of device 0x0402
+  CHECK_EQ(d.revision, 0xA1u);
+  d = DriverIdentityOf(nvidia, false); // a 64-bit program's NVIDIA driver
+  CHECK(std::string(d.driver) == "nvd3dumx.dll");
+  CHECK_EQ(d.subsys, 0x040210DEu);
+  CHECK_EQ(DeclTypesFor(nvidia.vendor), 0x33Fu);
+  CHECK((DeclTypesFor(nvidia.vendor) & (kDeclTypeUdec3 | kDeclTypeDec3n)) == 0);
+
+  /* an NVIDIA identity from PG_D3D9_ADAPTER: its own device in the subsystem */
+  const Identity gtx = Choose("10de:0611:NVIDIA GeForce 8800 GT", "Apple GPU", &malformed);
+  d = DriverIdentityOf(gtx, true);
+  CHECK(std::string(d.driver) == "nvd3dum.dll" && d.subsys == 0x061110DEu && d.revision == 0xA1u);
+  CHECK_EQ(DeclTypesFor(gtx.vendor), 0x33Fu);
+
+  const Identity ati = Choose("1002:9442:ATI Radeon HD 4850", "Apple GPU", &malformed);
+  d = DriverIdentityOf(ati, true);
+  CHECK(std::string(d.driver) == "aticfx32.dll" && d.subsys == 0u && d.revision == 0u);
+  CHECK(std::string(DriverIdentityOf(ati, false).driver) == "aticfx64.dll");
+  CHECK_EQ(DeclTypesFor(ati.vendor), 0x3FFu); // ATI's drivers report UDEC3 and DEC3N
+
+  const Identity metal = Choose("metal", "Apple A17 Pro GPU", &malformed);
+  d = DriverIdentityOf(metal, true);
+  CHECK(std::string(d.driver) == "DXMT (Metal)" && d.subsys == 0u && d.revision == 0u); // as before
+  CHECK(std::string(DriverIdentityOf(metal, false).driver) == "DXMT (Metal)");
+  CHECK_EQ(DeclTypesFor(metal.vendor), 0x3FFu);
+
+  const Identity intel = Choose("8086:0046:Intel HD Graphics", "Apple GPU", &malformed);
+  d = DriverIdentityOf(intel, true);
+  CHECK(std::string(d.driver) == "DXMT (Metal)" && d.subsys == 0u && d.revision == 0u);
+  CHECK_EQ(DeclTypesFor(intel.vendor), 0x3FFu);
+  CHECK(Line(intel, false) == "[d3d9] adapter identity 8086:0046 \"Intel HD Graphics\" (env); driver DXMT (Metal), "
+                              "subsystem 0x00000000, revision 0x00; DeclTypes 0x000003FF");
+
+  /* the bits named, and every other type kept */
+  CHECK_EQ(kDeclTypeUdec3, 0x40u);
+  CHECK_EQ(kDeclTypeDec3n, 0x80u);
+  CHECK_EQ(DeclTypesFor(kNvidiaVendor) | kDeclTypeUdec3 | kDeclTypeDec3n, kDeclTypesAll);
 }
 
 void
@@ -169,5 +222,6 @@ main() {
   TestMalformed();
   TestHex();
   TestDepthFormats();
+  TestDriverIdentity();
   return TestSummary("test_d3d9_adapter");
 }

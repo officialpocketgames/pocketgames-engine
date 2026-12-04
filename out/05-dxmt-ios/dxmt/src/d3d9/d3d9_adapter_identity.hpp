@@ -12,7 +12,9 @@
 // newest-driver version). A value that is neither is ignored, with a line, and the default used.
 // Nothing else follows from the identity: caps, formats and memory stay what the device supports.
 // Direct3D 10/11 and DXGI keep their own. Spec 07 clarification 14: except the depth formats
-// probed, which follow the card reported (DepthFormatOffered).
+// probed, which follow the card reported (DepthFormatOffered). Spec 07 clarification 17: and the
+// rest of the identifier (driver name, subsystem, revision) and DeclTypes, also as that card's
+// (DriverIdentityOf, DeclTypesFor), shown on the identity line.
 //
 // Pure (no Windows types), so tests/test_d3d9_adapter.cpp builds it as it is.
 
@@ -140,12 +142,63 @@ DriverVersionQuad(const Identity &id) {
   return int64_t((high << 32) | low);
 }
 
-/* "[d3d9] adapter identity 10de:0402 "NVIDIA GeForce 8600 GT" (default)" */
+/* ---- Spec 07 clarification 17: the rest of the identifier and DeclTypes, as the card reported ---- */
+
+constexpr uint32_t kAtiVendor = 0x1002;
+
+/* D3DADAPTER_IDENTIFIER9's Driver, SubSysId (the subsystem's device id << 16 | its vendor id) and
+   Revision */
+struct DriverIdentity {
+  const char *driver;
+  uint32_t subsys;
+  uint32_t revision;
+};
+
+constexpr const char *kMetalDriver = "DXMT (Metal)";
+constexpr uint32_t kNvidiaRevision = 0xA1;
+
+/* By the vendor reported, in a 32-bit or a 64-bit program:
+   - NVIDIA: its Direct3D 9 user-mode driver (nvd3dum.dll in a 32-bit program, nvd3dumx.dll in a
+     64-bit one), the subsystem of an NVIDIA board of that device (device << 16 | 0x10DE) and
+     revision 0xA1;
+   - ATI: its driver (aticfx32.dll, aticfx64.dll), subsystem and revision 0 as before;
+   - any other, Apple's (metal) among them: as before ("DXMT (Metal)", 0, 0). */
+inline DriverIdentity
+DriverIdentityOf(const Identity &id, bool program32) {
+  if (id.vendor == kNvidiaVendor)
+    return {program32 ? "nvd3dum.dll" : "nvd3dumx.dll", ((id.device & 0xFFFFu) << 16) | kNvidiaVendor,
+            kNvidiaRevision};
+  if (id.vendor == kAtiVendor)
+    return {program32 ? "aticfx32.dll" : "aticfx64.dll", 0, 0};
+  return {kMetalDriver, 0, 0};
+}
+
+constexpr uint32_t kDeclTypeUdec3 = 0x40;  /* D3DDTCAPS_UDEC3 */
+constexpr uint32_t kDeclTypeDec3n = 0x80;  /* D3DDTCAPS_DEC3N */
+constexpr uint32_t kDeclTypesAll = 0x3FF;  /* UBYTE4 through FLOAT16_4: every type the frontend reads */
+
+/* D3DCAPS9::DeclTypes: NVIDIA's Direct3D 9 drivers don't report UDEC3 and DEC3N, so an NVIDIA
+   identity doesn't either (the declarations still work if a program uses them); every other
+   identity reports all ten. */
+inline uint32_t
+DeclTypesFor(uint32_t vendor) {
+  return vendor == kNvidiaVendor ? (kDeclTypesAll & ~(kDeclTypeUdec3 | kDeclTypeDec3n)) : kDeclTypesAll;
+}
+
+/* "[d3d9] adapter identity 10de:0402 "NVIDIA GeForce 8600 GT" (default); driver nvd3dum.dll,
+   subsystem 0x040210DE, revision 0xA1; DeclTypes 0x0000033F (no UDEC3, DEC3N)" */
 inline std::string
-Line(const Identity &id) {
+Line(const Identity &id, bool program32) {
   char ids[32];
   std::snprintf(ids, sizeof(ids), "%04x:%04x", id.vendor, id.device);
-  return std::string("[d3d9] adapter identity ") + ids + " \"" + id.description + "\" (" + SourceName(id.source) + ")";
+  const DriverIdentity driver = DriverIdentityOf(id, program32);
+  const uint32_t decl = DeclTypesFor(id.vendor);
+  char rest[160];
+  std::snprintf(rest, sizeof(rest), "; driver %s, subsystem 0x%08X, revision 0x%02X; DeclTypes 0x%08X%s", driver.driver,
+                driver.subsys, driver.revision, decl,
+                (decl & (kDeclTypeUdec3 | kDeclTypeDec3n)) ? "" : " (no UDEC3, DEC3N)");
+  return std::string("[d3d9] adapter identity ") + ids + " \"" + id.description + "\" (" + SourceName(id.source) + ")" +
+         rest;
 }
 
 inline std::string
@@ -155,8 +208,6 @@ MalformedLine(const char *value) {
 }
 
 /* ---- Spec 07 clarification 14: depth formats consistent with the reported card ---- */
-
-constexpr uint32_t kAtiVendor = 0x1002;
 
 constexpr uint32_t
 FourCC(char a, char b, char c, char d) {

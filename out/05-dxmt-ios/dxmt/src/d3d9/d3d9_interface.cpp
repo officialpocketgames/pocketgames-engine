@@ -11,6 +11,8 @@
 // multisample answers by format, and the depth formats offered as the identity's card would.
 // Changed for MYIOSDECK (spec 07 clarification 16): L6V5U5 and X8L8V8U8 offered as texture and
 // cube texture.
+// Changed for MYIOSDECK (spec 07 clarification 17): the identifier's driver, subsystem and
+// revision and DeclTypes as the reported card's.
 #include "d3d9_interface.hpp"
 
 #include "Metal.hpp"
@@ -22,6 +24,7 @@
 #include "dxmt_format.hpp"
 #include "dxmt_shader_cache.hpp"
 #include "log/log.hpp"
+#include "util_bitness.hpp" // MYIOSDECK spec 07 clarification 17: a 32-bit program's driver name
 #include "util_env.hpp"
 #include "util_string.hpp"
 #include "wsi_monitor.hpp"
@@ -48,7 +51,7 @@ ProcessIdentity(WMT::Device device) {
     d9adapter::Identity chosen = d9adapter::Choose(value.c_str(), metal_name, &malformed);
     if (malformed)
       Logger::warn(d9adapter::MalformedLine(value.c_str()));
-    Logger::info(d9adapter::Line(chosen));
+    Logger::info(d9adapter::Line(chosen, kI386Build)); // clarification 17: the driver fields and DeclTypes too
     return chosen;
   }();
   return identity;
@@ -245,7 +248,6 @@ MTLD3D9Interface::GetAdapterIdentifier(UINT Adapter, DWORD Flags, D3DADAPTER_IDE
   auto device = m_adapters.object(Adapter);
 
   std::memset(pIdentifier, 0, sizeof(*pIdentifier));
-  std::snprintf(pIdentifier->Driver, MAX_DEVICE_IDENTIFIER_STRING, "%s", "DXMT (Metal)");
   std::snprintf(pIdentifier->DeviceName, sizeof(pIdentifier->DeviceName), "%s", "\\\\.\\DISPLAY1");
 
   /* MYIOSDECK spec 07 clarification 8: the identity (d3d9_adapter_identity.hpp), chosen once per
@@ -262,7 +264,13 @@ MTLD3D9Interface::GetAdapterIdentifier(UINT Adapter, DWORD Flags, D3DADAPTER_IDE
   // DeviceId stays non-zero for every source but an override's; some titles treat 0 as "no adapter"
   pIdentifier->VendorId = identity.vendor;
   pIdentifier->DeviceId = identity.device;
-  // SubSysId / Revision intentionally 0; wined3d does the same.
+  /* MYIOSDECK spec 07 clarification 17: the driver name, subsystem and revision of the card
+     reported (an NVIDIA identity: NVIDIA's user-mode driver and a board's subsystem and revision;
+     ATI: its driver; metal and others: "DXMT (Metal)", 0, 0 as before) */
+  const d9adapter::DriverIdentity driver = d9adapter::DriverIdentityOf(identity, kI386Build);
+  std::snprintf(pIdentifier->Driver, MAX_DEVICE_IDENTIFIER_STRING, "%s", driver.driver);
+  pIdentifier->SubSysId = driver.subsys;
+  pIdentifier->Revision = driver.revision;
 
   // Apps gate driver-bug workarounds on this version; a low value re-enables ancient workaround
   // paths. The NVIDIA default reports that card's driver; `metal` and an override report INT64_MAX
@@ -1036,8 +1044,9 @@ MTLD3D9Interface::GetDeviceCaps(UINT Adapter, D3DDEVTYPE DeviceType, D3DCAPS9 *p
   pCaps->MaxVertexShader30InstructionSlots = 32768;
   pCaps->MaxPixelShader30InstructionSlots = 32768;
 
-  pCaps->DeclTypes = D3DDTCAPS_UBYTE4 | D3DDTCAPS_UBYTE4N | D3DDTCAPS_SHORT2N | D3DDTCAPS_SHORT4N | D3DDTCAPS_USHORT2N |
-                     D3DDTCAPS_USHORT4N | D3DDTCAPS_UDEC3 | D3DDTCAPS_DEC3N | D3DDTCAPS_FLOAT16_2 | D3DDTCAPS_FLOAT16_4;
+  // MYIOSDECK spec 07 clarification 17: the ten types the frontend reads, but no UDEC3 and DEC3N
+  // under an NVIDIA identity, as NVIDIA's drivers report (d9adapter::DeclTypesFor)
+  pCaps->DeclTypes = d9adapter::DeclTypesFor(ProcessIdentity(m_adapters.object(Adapter)).vendor);
 
   pCaps->NumSimultaneousRTs = 4;
 

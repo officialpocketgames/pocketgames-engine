@@ -384,6 +384,15 @@ TestClarification14() {
   CHECK_EQ(dxmt::d9adapter::kFormatDF24, uint32_t(MAKEFOURCC('D', 'F', '2', '4')));
   CHECK_EQ(dxmt::d9adapter::kFormatD15S1, uint32_t(D3DFMT_D15S1));
   CHECK_EQ(dxmt::d9adapter::kFormatD24X4S4, uint32_t(D3DFMT_D24X4S4));
+  // spec 07 clarification 17: the DeclTypes bits against d3d9caps.h
+  CHECK_EQ(dxmt::d9adapter::kDeclTypeUdec3, uint32_t(D3DDTCAPS_UDEC3));
+  CHECK_EQ(dxmt::d9adapter::kDeclTypeDec3n, uint32_t(D3DDTCAPS_DEC3N));
+  CHECK_EQ(dxmt::d9adapter::kDeclTypesAll,
+           uint32_t(D3DDTCAPS_UBYTE4 | D3DDTCAPS_UBYTE4N | D3DDTCAPS_SHORT2N | D3DDTCAPS_SHORT4N | D3DDTCAPS_USHORT2N |
+                    D3DDTCAPS_USHORT4N | D3DDTCAPS_UDEC3 | D3DDTCAPS_DEC3N | D3DDTCAPS_FLOAT16_2 | D3DDTCAPS_FLOAT16_4));
+  CHECK_EQ(dxmt::d9adapter::DeclTypesFor(dxmt::d9adapter::kNvidiaVendor),
+           uint32_t(D3DDTCAPS_UBYTE4 | D3DDTCAPS_UBYTE4N | D3DDTCAPS_SHORT2N | D3DDTCAPS_SHORT4N | D3DDTCAPS_USHORT2N |
+                    D3DDTCAPS_USHORT4N | D3DDTCAPS_FLOAT16_2 | D3DDTCAPS_FLOAT16_4));
 
   /* the sample sets */
   CHECK_STR(SampleSetText(0), "");
